@@ -111,8 +111,8 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   except the current one and those checked out in a worktree, each with a box, and runs
   `git branch -D` on the ticked ones; the remote branches stay.
 - **Nettoyer** (2026-12-08): next to « Tout fetch », a menu offers both cleanups for
-  every repo of the source at once, « Worktrees mergés (N)… » and « Branches mergées
-  (N)… », handy on a monorepo with dozens of agent worktrees. Their confirmations are
+  every repo of the source at once, « Worktrees mergés (N) » and « Branches mergées
+  (N) », handy on a monorepo with dozens of agent worktrees. Their confirmations are
   the per-repo ones, grouped under each repo name. While the menu is open every
   worktree status is loaded, and the worktree entry waits for them, so that unticked
   uncommitted work is known.

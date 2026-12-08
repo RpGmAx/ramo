@@ -924,7 +924,7 @@ impl App {
                         let entry = ui
                             .add_enabled(
                                 worktrees > 0 && !pending,
-                                egui::Button::new(format!("Worktrees mergés ({worktrees})…")),
+                                egui::Button::new(format!("Worktrees mergés ({worktrees})")),
                             )
                             .on_disabled_hover_text(if pending {
                                 "Vérification des fichiers modifiés des worktrees…"
@@ -942,7 +942,7 @@ impl App {
                         let entry = ui
                             .add_enabled(
                                 branches > 0,
-                                egui::Button::new(format!("Branches mergées ({branches})…")),
+                                egui::Button::new(format!("Branches mergées ({branches})")),
                             )
                             .on_disabled_hover_text("Aucune branche locale dont la PR est mergée");
                         if entry.clicked() {
