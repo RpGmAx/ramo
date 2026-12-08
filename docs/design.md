@@ -76,7 +76,7 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   its last commit and its uncommitted edits, in amber after 14 days. The trash button
   asks for confirmation, says the branch is kept and how many uncommitted files will
   be lost, then runs `git worktree remove` (`--force` when dirty). A lent worktree
-  cannot be removed. « Supprimer les mergés (N)… » (2026-12-08), above an unfolded list,
+  cannot be removed. « Supprimer les mergés (N) » (2026-12-08), above an unfolded list,
   only offers the worktrees whose PR is merged, each with a box: ticked when clean,
   unticked when it has uncommitted changes, since a coding agent may still be working
   there. Their branches go too (one box for all). The removals run one after the other
@@ -107,7 +107,7 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   changes, and a maximized window is left alone. The branch picker does not resize it:
   it opens above or below the branch name, wherever there is more room, and its list
   shrinks to fit; only a window too short for any list (one repo) grows for it. At its
-  top right, « Supprimer les mergées (N)… » lists the local branches whose PR is merged,
+  top right, « Supprimer les mergées (N) » lists the local branches whose PR is merged,
   except the current one and those checked out in a worktree, each with a box, and runs
   `git branch -D` on the ticked ones; the remote branches stay.
 - **Nettoyer** (2026-12-08): next to « Tout fetch », a menu offers both cleanups for

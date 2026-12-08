@@ -1772,7 +1772,7 @@ fn worktree_list(
                 let clean = ui
                     .add_enabled(
                         !row.busy && row.worktrees_checked,
-                        egui::Button::new(format!("Supprimer les mergés ({merged})…"))
+                        egui::Button::new(format!("Supprimer les mergés ({merged})"))
                             .min_size(vec2(96.0, 26.0)),
                     )
                     .on_hover_text("Supprimer d'un coup les worktrees dont la PR est mergée");
@@ -2144,7 +2144,7 @@ fn branch_picker(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(group) = merged {
                         let prune = ui
-                            .button(format!("Supprimer les mergées ({})…", group.items.len()))
+                            .button(format!("Supprimer les mergées ({})", group.items.len()))
                             .on_hover_text("Supprimer en local les branches dont la PR est mergée");
                         if prune.clicked() {
                             requests.push((

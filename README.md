@@ -39,7 +39,7 @@ terminal).
   vert à jour, ambre en retard, cyan en avance, violet branche non publiée, rouge erreur.
 - **La branche**, en grand, ouvre la liste des branches locales puis distantes (avec un
   filtre) ; choisir une branche distante crée la branche locale qui la suit.
-  « Supprimer les mergées… », en haut de cette liste, fait le ménage des branches
+  « Supprimer les mergées », en haut de cette liste, fait le ménage des branches
   locales dont la PR est mergée.
 - **Sync** porte les compteurs (« Sync ↓2 », « Sync ↑1 », « Publier ») et fait ce que fait
   VS Code : `git pull` puis `git push`, ou `git push -u origin <branche>` pour publier.
@@ -52,7 +52,7 @@ terminal).
     tester là où tourne votre environnement local ; « Rendre » remet tout en place.
   - La corbeille supprime le worktree après confirmation, et sa branche si on le
     souhaite (proposé d'office quand la PR est mergée).
-  - « Supprimer les mergés… » fait le ménage d'un coup parmi les worktrees dont la PR
+  - « Supprimer les mergés » fait le ménage d'un coup parmi les worktrees dont la PR
     est mergée : chacun a sa case, cochée sauf s'il a des modifications non commitées,
     et leurs branches partent avec. La confirmation dit l'espace disque libéré.
 - **Les PR GitHub** de vos branches s'affichent (via `gh`), cliquables.
