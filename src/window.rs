@@ -397,8 +397,16 @@ enum Pick {
     Workspace,
 }
 
+struct Source {
+    path: PathBuf,
+    title: String,
+    error: Option<String>,
+}
+
 struct Row {
     repo: Repo,
+    /// Index into `App::sources`.
+    source: usize,
     status: Option<Result<RepoStatus, String>>,
     branches: Branches,
     fetched: Option<SystemTime>,
@@ -418,12 +426,36 @@ struct Row {
     filter: String,
 }
 
+fn new_row(repo: &Repo) -> Row {
+    Row {
+        repo: repo.clone(),
+        source: 0,
+        status: None,
+        branches: Branches::default(),
+        fetched: None,
+        counts: HashMap::new(),
+        worktrees: Vec::new(),
+        worktrees_checked: false,
+        borrow: None,
+        show_files: false,
+        show_worktrees: false,
+        web: None,
+        prs: HashMap::new(),
+        prs_asked: None,
+        loading: false,
+        busy: false,
+        progress: None,
+        error: None,
+        filter: String::new(),
+    }
+}
+
 struct App {
-    source: Option<PathBuf>,
+    sources: Vec<Source>,
     persist: bool,
     source_error: Option<String>,
     rows: Vec<Row>,
-    // Bumped on every source change so results from the previous source are dropped.
+    // Bumped when rows move, so results addressed to their former indexes are dropped.
     generation: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -443,9 +475,13 @@ struct App {
     fitted: Option<f32>,
 }
 
-pub fn run(source_override: Option<PathBuf>) -> anyhow::Result<()> {
-    let persist = source_override.is_none();
-    let initial = source_override.or_else(|| source::load_saved(&source::config_file()));
+pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
+    let persist = overrides.is_empty();
+    let initial = if persist {
+        source::load_saved(&source::config_file())
+    } else {
+        overrides
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(desktop::APP_NAME)
@@ -474,7 +510,7 @@ pub fn run(source_override: Option<PathBuf>) -> anyhow::Result<()> {
             }
             let (tx, rx) = channel();
             let mut app = App {
-                source: None,
+                sources: Vec::new(),
                 persist,
                 source_error: None,
                 rows: Vec::new(),
@@ -492,9 +528,7 @@ pub fn run(source_override: Option<PathBuf>) -> anyhow::Result<()> {
                 sizes: HashMap::new(),
                 fitted: None,
             };
-            if let Some(path) = initial {
-                app.set_source(path, false);
-            }
+            app.load_sources(initial);
             Ok(Box::new(app))
         }),
     )
@@ -536,52 +570,94 @@ fn need_height(ctx: &egui::Context, height: f32) {
 }
 
 impl App {
-    fn set_source(&mut self, path: PathBuf, save: bool) {
-        match source::load_repos(&path) {
-            Ok(repos) => {
-                if save
-                    && self.persist
-                    && let Err(e) = source::save(&source::config_file(), &path)
-                {
-                    self.source_error = Some(e.to_string());
-                    return;
-                }
-                self.generation += 1;
-                self.rows = repos
-                    .into_iter()
-                    .map(|repo| Row {
-                        repo,
-                        status: None,
-                        branches: Branches::default(),
-                        fetched: None,
-                        counts: HashMap::new(),
-                        worktrees: Vec::new(),
-                        worktrees_checked: false,
-                        borrow: None,
-                        show_files: false,
-                        show_worktrees: false,
-                        web: None,
-                        prs: HashMap::new(),
-                        prs_asked: None,
-                        loading: false,
-                        busy: false,
-                        progress: None,
-                        error: None,
-                        filter: String::new(),
-                    })
-                    .collect();
-                #[cfg(debug_assertions)]
-                if std::env::var_os("RAMO_UNFOLD").is_some() {
-                    for row in &mut self.rows {
-                        (row.show_files, row.show_worktrees) = (true, true);
+    /// Rows of repos still listed keep their state. Only when they moved (a source removed)
+    /// are in-flight results dropped and open confirmations, which hold row indexes, closed.
+    fn load_sources(&mut self, paths: Vec<PathBuf>) {
+        let before: Vec<PathBuf> = self.rows.iter().map(|r| r.repo.path.clone()).collect();
+        let mut old: HashMap<PathBuf, Row> = self
+            .rows
+            .drain(..)
+            .map(|row| (row.repo.path.clone(), row))
+            .collect();
+        let mut rows = Vec::new();
+        self.sources = source::load_all(&paths)
+            .into_iter()
+            .enumerate()
+            .map(|(index, loaded)| {
+                let error = match loaded.repos {
+                    Ok(repos) => {
+                        for repo in repos {
+                            let mut row = old.remove(&repo.path).unwrap_or_else(|| new_row(&repo));
+                            (row.repo, row.source) = (repo, index);
+                            rows.push(row);
+                        }
+                        None
                     }
+                    Err(e) => Some(e),
+                };
+                Source {
+                    path: loaded.path,
+                    title: loaded.title,
+                    error,
                 }
-                self.source = Some(path);
-                self.source_error = None;
-                self.last_refresh = None;
+            })
+            .collect();
+        let kept_in_place = rows.len() >= before.len()
+            && rows
+                .iter()
+                .zip(&before)
+                .all(|(row, path)| &row.repo.path == path);
+        if !kept_in_place {
+            self.generation += 1;
+            for row in &mut rows {
+                (row.busy, row.loading, row.progress) = (false, false, None);
             }
-            Err(e) => self.source_error = Some(format!("{} : {e}", path.display())),
+            self.confirm = None;
+            self.confirm_clean = None;
+            self.confirm_branches = None;
+            self.sizes.clear();
         }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("RAMO_UNFOLD").is_some() {
+            for row in &mut rows {
+                (row.show_files, row.show_worktrees) = (true, true);
+            }
+        }
+        self.rows = rows;
+        self.last_refresh = None;
+    }
+
+    fn set_sources(&mut self, paths: Vec<PathBuf>) {
+        if self.persist
+            && let Err(e) = source::save(&source::config_file(), &paths)
+        {
+            self.source_error = Some(e.to_string());
+            return;
+        }
+        self.source_error = None;
+        self.load_sources(paths);
+    }
+
+    fn add_source(&mut self, path: PathBuf) {
+        let mut paths: Vec<PathBuf> = self.sources.iter().map(|s| s.path.clone()).collect();
+        let shown: Vec<PathBuf> = self.rows.iter().map(|r| r.repo.path.clone()).collect();
+        if let Err(e) = source::check_addition(&path, &paths, &shown) {
+            self.source_error = Some(format!("{} : {e}", path.display()));
+            return;
+        }
+        paths.push(path);
+        self.set_sources(paths);
+    }
+
+    fn remove_source(&mut self, index: usize) {
+        let paths = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, s)| s.path.clone())
+            .collect();
+        self.set_sources(paths);
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -762,7 +838,7 @@ impl App {
                 Msg::Picked(picked) => {
                     self.picking = false;
                     if let Some(path) = picked {
-                        self.set_source(path, true);
+                        self.add_source(path);
                     }
                 }
                 _ => {}
@@ -813,7 +889,7 @@ impl App {
         });
     }
 
-    fn header(&mut self, ui: &mut Ui, source: &Path) {
+    fn header(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
@@ -883,19 +959,59 @@ impl App {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.set_max_width(ui.available_width() - 80.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(source_label(source)).color(p.muted))
-                            .truncate(),
-                    )
-                    .on_hover_text(source.display().to_string());
-                    let change = ui.add_enabled(!self.picking, egui::Link::new("Changer"));
-                    Popup::menu(&change).show(|ui| {
-                        ui.set_min_width(220.0);
-                        if ui.button("Un dossier git").clicked() {
+                    match self.sources.as_slice() {
+                        [only] => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(source_label(&only.path)).color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(only.path.display().to_string());
+                        }
+                        several => {
+                            ui.label(
+                                RichText::new(format!("{} sources", several.len())).color(p.muted),
+                            );
+                        }
+                    }
+                    let manage = ui.add_enabled(!self.picking, egui::Link::new("Gérer"));
+                    #[cfg(debug_assertions)]
+                    if std::env::var_os("RAMO_SOURCES").is_some() {
+                        Popup::open_id(&ctx, Popup::default_response_id(&manage));
+                    }
+                    Popup::menu(&manage).show(|ui| {
+                        ui.set_min_width(260.0);
+                        let mut remove = None;
+                        for (index, source) in self.sources.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.set_max_width(360.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cross = icon_button(ui, p, 22.0, paint_cross, p.red)
+                                        .on_hover_text("Retirer cette source");
+                                    if cross.clicked() {
+                                        remove = Some(index);
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(source_label(&source.path))
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(source.path.display().to_string());
+                                    });
+                                });
+                            });
+                        }
+                        if let Some(index) = remove {
+                            ui.close();
+                            self.remove_source(index);
+                        }
+                        ui.separator();
+                        if ui.button("Ajouter un dossier git…").clicked() {
                             ui.close();
                             self.pick(&ctx, Pick::Folder);
                         }
-                        if ui.button("Un fichier workspace").clicked() {
+                        if ui.button("Ajouter un workspace…").clicked() {
                             ui.close();
                             self.pick(&ctx, Pick::Workspace);
                         }
@@ -1267,8 +1383,17 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let titled = self.sources.len() > 1;
+                let mut next = 0;
                 for (index, row) in self.rows.iter_mut().enumerate() {
+                    while next <= row.source {
+                        section_head(ui, &self.sources[next], titled);
+                        next += 1;
+                    }
                     lane(ui, index, row, &mut requests);
+                }
+                for source in &self.sources[next.min(self.sources.len())..] {
+                    section_head(ui, source, titled);
                 }
             });
         for (index, request) in requests {
@@ -1313,6 +1438,13 @@ fn lane(ui: &mut Ui, index: usize, row: &mut Row, requests: &mut Vec<(usize, Req
                                 requests.push((index, Request::Fetch));
                             }
                         });
+                        if !row.worktrees.is_empty()
+                            && worktrees_button(ui, p, row.worktrees.len(), row.show_worktrees)
+                                .clicked()
+                        {
+                            row.show_worktrees = !row.show_worktrees;
+                            requests.push((index, Request::Refresh));
+                        }
                         if row.busy {
                             ui.spinner();
                             if let Some((done, total)) = row.progress {
@@ -1411,6 +1543,28 @@ fn fetch_button(ui: &mut Ui, p: &Palette) -> egui::Response {
         .on_hover_text("Fetch : récupérer les nouveautés sans toucher à la branche")
 }
 
+fn worktrees_button(ui: &mut Ui, p: &Palette, count: usize, open: bool) -> egui::Response {
+    let color = if open { p.link } else { p.text };
+    // Room on the left for the fork glyph.
+    let mut button =
+        egui::Button::new(RichText::new(format!("      Worktrees {count}")).color(color))
+            .min_size(vec2(0.0, 32.0));
+    if open {
+        button = button.stroke(Stroke::new(1.0, p.link));
+    }
+    let response = ui.add(button).on_hover_text(if open {
+        "Masquer les worktrees"
+    } else {
+        "Afficher les worktrees"
+    });
+    let glyph = Rect::from_center_size(
+        pos2(response.rect.left() + 17.0, response.rect.center().y),
+        vec2(12.0, 14.0),
+    );
+    paint_fork(ui, glyph, color);
+    response
+}
+
 fn icon_button(
     ui: &mut Ui,
     p: &Palette,
@@ -1470,16 +1624,6 @@ fn detail_line(
         }
         if status.changed > 0
             && disclosure(ui, &labels::files_label(status.changed), p.dirty, &mut row.show_files)
-        {
-            requests.push((index, Request::Refresh));
-        }
-        if !row.worktrees.is_empty()
-            && disclosure(
-                ui,
-                &labels::worktrees_label(row.worktrees.len() as u32),
-                p.text,
-                &mut row.show_worktrees,
-            )
         {
             requests.push((index, Request::Refresh));
         }
@@ -1825,6 +1969,48 @@ fn snapshot(
     })
 }
 
+/// A source's title, with several sources, and its loading error.
+fn section_head(ui: &mut Ui, source: &Source, titled: bool) {
+    if !titled && source.error.is_none() {
+        return;
+    }
+    let p = theme::palette(ui.ctx());
+    Frame::new()
+        .fill(p.base)
+        .inner_margin(Margin {
+            left: 20,
+            right: 14,
+            top: 12,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if titled {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(source.title.to_uppercase())
+                            .font(FontId::new(11.0, theme::medium()))
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(source_label(&source.path))
+                                    .small()
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(source.path.display().to_string());
+                    });
+                });
+            }
+            if let Some(error) = &source.error {
+                ui.add(egui::Label::new(RichText::new(error).small().color(p.error())).wrap());
+            }
+        });
+}
+
 fn repo_name(ui: &mut Ui, p: &Palette, name: &str, web: Option<&str>) {
     let font = FontId::new(12.0, theme::medium());
     let Some(url) = web else {
@@ -2060,6 +2246,43 @@ fn paint_fetch(ui: &Ui, rect: Rect, color: Color32) {
     );
 }
 
+fn paint_fork(ui: &Ui, rect: Rect, color: Color32) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.4, color);
+    let r = 2.0;
+    let (left, right) = (
+        pos2(rect.left() + r, rect.top() + r),
+        pos2(rect.right() - r, rect.top() + r),
+    );
+    let bottom = pos2(rect.center().x, rect.bottom() - r);
+    for center in [left, right, bottom] {
+        painter.circle_stroke(center, r, stroke);
+    }
+    let join = pos2(rect.center().x, rect.center().y + 1.0);
+    painter.line(
+        vec![pos2(left.x, left.y + r), pos2(left.x, join.y - 2.0), join],
+        stroke,
+    );
+    painter.line(
+        vec![
+            pos2(right.x, right.y + r),
+            pos2(right.x, join.y - 2.0),
+            join,
+        ],
+        stroke,
+    );
+    painter.line_segment([join, pos2(bottom.x, bottom.y - r)], stroke);
+}
+
+fn paint_cross(ui: &Ui, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let r = rect.shrink(rect.width() * 0.1);
+    ui.painter()
+        .line_segment([r.left_top(), r.right_bottom()], stroke);
+    ui.painter()
+        .line_segment([r.right_top(), r.left_bottom()], stroke);
+}
+
 fn paint_folder(ui: &Ui, rect: Rect, color: Color32) {
     let r = rect.shrink2(vec2(1.0, 2.5));
     let stroke = Stroke::new(1.4, color);
@@ -2083,7 +2306,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = theme::palette(&ctx);
         self.drain();
-        if self.source.is_some()
+        if !self.sources.is_empty()
             && self
                 .last_refresh
                 .is_none_or(|t| t.elapsed() >= REFRESH_EVERY)
@@ -2131,10 +2354,10 @@ impl eframe::App for App {
             debug_snapshot(&ctx, &self.rows);
         }
 
-        let Some(source) = self.source.clone() else {
+        if self.sources.is_empty() {
             egui::CentralPanel::default_margins().show(ui, |ui| self.welcome(ui));
             return;
-        };
+        }
 
         let header = egui::Panel::top("source")
             .frame(
@@ -2143,7 +2366,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(16, 10))
                     .stroke(Stroke::NONE),
             )
-            .show(ui, |ui| self.header(ui, &source));
+            .show(ui, |ui| self.header(ui));
         let lanes = egui::CentralPanel::default_margins()
             .frame(
                 Frame::new()

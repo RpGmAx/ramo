@@ -37,13 +37,19 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
 
 ## Design
 
-- **Source** (added 2026-11-16): on first launch the window asks
-  for a git folder or a `.code-workspace` file (native picker through the XDG portal).
-  The choice is kept in `~/.config/ramo/config.json`; « Changer… » at the top of
-  the window picks another one. A folder gives one
+- **Sources** (added 2026-11-16, several since 2026-12-08): on first launch the window
+  asks for a git folder or a `.code-workspace` file (native picker through the XDG
+  portal). « Gérer » at the top lists the sources, each with a cross to remove it, and
+  adds a folder or a workspace; the list is kept in `~/.config/ramo/config.json`
+  (`{"sources": [...]}`; a former `{"source": ...}` is read as one). A folder gives one
   repo (the git root containing it); a workspace gives its `folders[].path` (JSONC,
-  relative to the file), in VS Code order. `--source <path>` forces a source without
-  touching the config.
+  relative to the file), in VS Code order. With several sources each gets a section
+  titled with the workspace stem or the folder name, its path on the right; a repo
+  already shown by an earlier source is left out, and a source that fails to load shows
+  its error in its section. The rows stay one list tagged with their source: adding a
+  source appends rows without disturbing anything; removing one moves rows, so results
+  in flight are dropped and open confirmations close. `--source <path>`, repeatable,
+  forces sources without touching the config.
 - **Name, launch, icon** (2026-12-08): shown as « Ramo » (app id, crate, binary
   and config folder `ramo`): « branch » in Italian and Portuguese, short and the same in every
   language the app may be shown in. Icon `ramo<hash of the SVG>`: no dash, since icon lookup falls back
@@ -93,7 +99,7 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   « fetch il y a 2 min », from the mtime of `FETCH_HEAD`). On the right, Fetch is an
   icon button and Sync is the main button: filled with the state colour and carrying
   the counts (« Sync ↓2 », « Sync ↑1 », « Publier »), or a quiet « À jour » when there
-  is nothing to do. A single header line shows the source, « Changer » and « Tout
+  is nothing to do. A single header line shows the source (or « N sources »), « Gérer » and « Tout
   fetch »; there is no refresh button, status refreshes every 5 s and after each
   action. The window height follows its content (2026-12-08): lanes, unfolded lists,
   errors, and an open confirmation, up to the screen height less
@@ -118,8 +124,9 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   total says « au moins » until they are done. Branch deletion frees nothing worth
   showing: its objects stay until git's garbage collection. Fira Sans (OFL) is embedded; dark and light palettes follow the system
   theme. Git errors are shown under the lane.
-- **Changed files and worktrees** (added 2026-11-16): in the
-  detail line, « N fichiers modifiés » and « N worktrees » unfold under the lane. The
+- **Changed files and worktrees** (added 2026-11-16): « N fichiers modifiés », in the
+  detail line, and the « Worktrees N » button, left of Fetch (2026-12-08; it was a small
+  link in the detail line, hard to hit), unfold under the lane. The
   file list shows a status letter, the path and `+a −r` (`git diff HEAD --numstat`);
   clicking a file opens it with `xdg-open`. Each linked worktree (`git worktree list`)
   shows its folder, branch and state (in a bordered box seven rows high that scrolls on

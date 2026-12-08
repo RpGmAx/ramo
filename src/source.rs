@@ -4,7 +4,11 @@ use crate::workspace::Repo;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Config {
-    source: PathBuf,
+    #[serde(default)]
+    sources: Vec<PathBuf>,
+    /// The single source of configs written before several were possible.
+    #[serde(default, skip_serializing)]
+    source: Option<PathBuf>,
 }
 
 pub fn config_file() -> PathBuf {
@@ -13,24 +17,99 @@ pub fn config_file() -> PathBuf {
         .join("ramo/config.json")
 }
 
-pub fn load_saved(config: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(config).ok()?;
-    serde_json::from_str::<Config>(&text).ok().map(|c| c.source)
+pub fn load_saved(config: &Path) -> Vec<PathBuf> {
+    let Some(config) = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+    else {
+        return Vec::new();
+    };
+    if config.sources.is_empty() {
+        config.source.into_iter().collect()
+    } else {
+        config.sources
+    }
 }
 
-pub fn save(config: &Path, source: &Path) -> anyhow::Result<()> {
+pub fn save(config: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
     if let Some(dir) = config.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(&Config {
-        source: source.to_owned(),
+        sources: sources.to_vec(),
+        source: None,
     })?;
     std::fs::write(config, text)?;
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct Loaded {
+    pub path: PathBuf,
+    pub title: String,
+    pub repos: Result<Vec<Repo>, String>,
+}
+
+/// A repo already listed by an earlier source is left out of the later ones.
+pub fn load_all(paths: &[PathBuf]) -> Vec<Loaded> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .iter()
+        .map(|path| Loaded {
+            path: path.clone(),
+            title: title(path),
+            repos: load_repos(path)
+                .map(|repos| {
+                    repos
+                        .into_iter()
+                        .filter(|repo| {
+                            seen.insert(repo.path.canonicalize().unwrap_or(repo.path.clone()))
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+        })
+        .collect()
+}
+
+/// Refuses a path that would add no repo: not a repo, a source already followed, or repos
+/// already shown through another source.
+pub fn check_addition(path: &Path, sources: &[PathBuf], shown: &[PathBuf]) -> anyhow::Result<()> {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let repos = load_repos(path)?;
+    let target = canonical(path);
+    if sources.iter().any(|s| canonical(s) == target)
+        || (path.is_dir()
+            && sources
+                .iter()
+                .filter(|s| s.is_dir())
+                .any(|s| load_repos(s).is_ok_and(|r| r == repos)))
+    {
+        anyhow::bail!("Cette source est déjà suivie.");
+    }
+    let shown: std::collections::HashSet<PathBuf> = shown.iter().map(|p| canonical(p)).collect();
+    if repos.iter().all(|r| shown.contains(&canonical(&r.path))) {
+        anyhow::bail!("Ces dépôts sont déjà affichés.");
+    }
+    Ok(())
+}
+
+/// A workspace file is named by its stem, a folder by its name.
+pub fn title(path: &Path) -> String {
+    let name = if path.extension().is_some_and(|e| e == "code-workspace") {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// A file is read as a VS Code workspace; a folder resolves to the git repo containing it.
 pub fn load_repos(source: &Path) -> anyhow::Result<Vec<Repo>> {
+    if !source.exists() {
+        anyhow::bail!("Ce fichier ou ce dossier n'existe plus.");
+    }
     if source.is_file() {
         return crate::workspace::load_workspace(source);
     }
@@ -59,20 +138,144 @@ mod tests {
     }
 
     #[test]
-    fn saved_source_round_trips() {
+    fn saved_sources_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sub/config.json");
 
-        save(&config, Path::new("/home/me/repo")).unwrap();
+        save(&config, &["/a".into(), "/b".into()]).unwrap();
 
-        assert_eq!(load_saved(&config), Some(PathBuf::from("/home/me/repo")));
+        assert_eq!(
+            load_saved(&config),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+    }
+
+    #[test]
+    fn legacy_single_source_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, r#"{"source": "/home/me/repo"}"#).unwrap();
+
+        assert_eq!(load_saved(&config), [PathBuf::from("/home/me/repo")]);
     }
 
     #[test]
     fn no_saved_source_when_config_is_missing() {
         let dir = tempfile::tempdir().unwrap();
 
-        assert_eq!(load_saved(&dir.path().join("config.json")), None);
+        assert!(load_saved(&dir.path().join("config.json")).is_empty());
+    }
+
+    #[test]
+    fn repo_in_two_sources_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        std::fs::create_dir(&repo).unwrap();
+        git_init(&repo);
+        let ws = dir.path().join("w.code-workspace");
+        std::fs::write(&ws, r#"{"folders": [{"path": "r"}]}"#).unwrap();
+
+        let loaded = load_all(&[ws, repo]);
+
+        assert_eq!(loaded[0].repos.as_ref().unwrap().len(), 1);
+        assert_eq!(loaded[1].repos, Ok(vec![]));
+    }
+
+    #[test]
+    fn broken_source_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        std::fs::create_dir(&repo).unwrap();
+        git_init(&repo);
+
+        let loaded = load_all(&[dir.path().join("gone.code-workspace"), repo]);
+
+        assert!(loaded[0].repos.is_err());
+        assert_eq!(loaded[1].repos.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_source_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = load_repos(&dir.path().join("gone.code-workspace"))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, "Ce fichier ou ce dossier n'existe plus.");
+    }
+
+    fn repo_in(dir: &Path, name: &str) -> PathBuf {
+        let repo = dir.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git_init(&repo);
+        repo
+    }
+
+    #[test]
+    fn adding_a_folder_that_is_no_repo_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = check_addition(dir.path(), &[], &[])
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, "Ce dossier n'est pas un dépôt git.");
+    }
+
+    #[test]
+    fn adding_a_followed_source_again_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path(), "r");
+        let through_subfolder = repo.join("sub/..");
+        std::fs::create_dir(repo.join("sub")).unwrap();
+
+        let err = check_addition(
+            &through_subfolder,
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(err, "Cette source est déjà suivie.");
+    }
+
+    #[test]
+    fn adding_repos_already_shown_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_in(dir.path(), "r");
+        let ws = dir.path().join("w.code-workspace");
+        std::fs::write(&ws, r#"{"folders": [{"path": "r"}]}"#).unwrap();
+
+        // Shown through the workspace, whose paths are not canonical.
+        let err = check_addition(&repo, &[ws], &[dir.path().join("r")])
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, "Ces dépôts sont déjà affichés.");
+    }
+
+    #[test]
+    fn adding_a_new_repo_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = repo_in(dir.path(), "a");
+        let new = repo_in(dir.path(), "b");
+
+        assert!(
+            check_addition(
+                &new,
+                std::slice::from_ref(&shown),
+                std::slice::from_ref(&shown)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(title(Path::new("/x/equipe.code-workspace")), "equipe");
+        assert_eq!(title(Path::new("/x/reposync")), "reposync");
     }
 
     #[test]

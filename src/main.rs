@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use ramo::desktop;
 
-fn parse_source() -> anyhow::Result<Option<PathBuf>> {
-    let mut source = None;
+fn parse_sources() -> anyhow::Result<Vec<PathBuf>> {
+    let mut sources = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -17,12 +17,12 @@ fn parse_source() -> anyhow::Result<Option<PathBuf>> {
                 let path = it
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--source attend un chemin"))?;
-                source = Some(PathBuf::from(path));
+                sources.push(PathBuf::from(path));
             }
             other => anyhow::bail!("argument inconnu : {other}"),
         }
     }
-    Ok(source)
+    Ok(sources)
 }
 
 /// Apps opened from the Finder get a bare PATH, without Homebrew's gh.
@@ -44,7 +44,7 @@ fn add_homebrew_to_path() {
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     add_homebrew_to_path();
-    let source = parse_source()?;
+    let sources = parse_sources()?;
     if let (Some(appimage), Some(data)) = (std::env::var_os("APPIMAGE"), dirs::data_dir()) {
         let wrote = desktop::integrate(
             &data,
@@ -63,5 +63,5 @@ fn main() -> anyhow::Result<()> {
                 .status();
         }
     }
-    window::run(source)
+    window::run(sources)
 }

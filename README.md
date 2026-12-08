@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="640" alt="La fenêtre : quatre dépôts, leurs branches, leurs fichiers modifiés et leurs worktrees">
+  <img src="docs/screenshot.png" width="640" alt="La fenêtre : deux sources, un workspace de quatre dépôts et un dépôt seul, avec leurs branches, leurs fichiers modifiés et leurs worktrees">
 </p>
 
 ## Pourquoi
@@ -33,6 +33,8 @@ terminal).
 
 ## Ce qu'il fait
 
+- **Plusieurs sources** dans la même fenêtre, chacune un dossier git ou un workspace,
+  chacune dans sa section ; « Gérer », en haut, en ajoute ou en retire.
 - **Un dépôt par ligne**, avec un liseré de couleur qui donne l'état d'un coup d'œil :
   vert à jour, ambre en retard, cyan en avance, violet branche non publiée, rouge erreur.
 - **La branche**, en grand, ouvre la liste des branches locales puis distantes (avec un
@@ -44,8 +46,8 @@ terminal).
   **Fetch** fait un `git fetch --prune`.
 - **Les fichiers modifiés** se déplient sous le dépôt, avec leur statut et le nombre de
   lignes ajoutées ou retirées ; un clic ouvre le fichier.
-- **Les worktrees** aussi : leur branche, leur état, la date de leur dernière
-  modification (en ambre au-delà de deux semaines) et l'état de leur PR.
+- **Les worktrees** se déplient avec le bouton « Worktrees N », à côté de Fetch : leur
+  branche, leur état, la date de leur dernière modification (en ambre au-delà de deux semaines) et l'état de leur PR.
   - « Tester ici » passe la branche du worktree dans le checkout principal, pour la
     tester là où tourne votre environnement local ; « Rendre » remet tout en place.
   - La corbeille supprime le worktree après confirmation, et sa branche si on le
@@ -77,14 +79,15 @@ Il faut `git`, et [`gh`](https://cli.github.com/) connecté pour voir les PR.
 ## Utilisation
 
 Au premier lancement, choisissez un dossier git, ou un fichier `.code-workspace` pour
-suivre tous ses dossiers. Le choix est retenu (`~/.config/ramo/config.json`) et
-« Changer » en haut de la fenêtre en prend un autre.
+suivre tous ses dossiers. « Gérer », en haut de la fenêtre, ajoute d'autres sources ou en
+retire ; la liste est retenue dans `~/.config/ramo/config.json`.
 
 ```bash
-ramo-x86_64.AppImage --source ~/projets/mon-workspace.code-workspace
+ramo-x86_64.AppImage --source ~/projets/mon-workspace.code-workspace --source ~/projets/outil
 ```
 
-`--source` utilise ce dossier ou ce workspace sans toucher au choix enregistré.
+`--source`, autant de fois que voulu, ouvre ces dossiers ou ces workspaces sans toucher
+aux sources enregistrées.
 
 ## Construire
 
