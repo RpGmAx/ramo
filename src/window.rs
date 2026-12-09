@@ -514,7 +514,11 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(desktop::APP_NAME)
+            .with_title(format!(
+                "{} {}",
+                desktop::APP_NAME,
+                env!("CARGO_PKG_VERSION")
+            ))
             .with_app_id(desktop::APP_ID)
             .with_inner_size([760.0, forced_height().unwrap_or(380.0)])
             .with_min_inner_size([560.0, MIN_HEIGHT])
@@ -1611,8 +1615,10 @@ fn lane(ui: &mut Ui, index: usize, row: &mut Row, requests: &mut Vec<(usize, Req
                     });
                 },
             );
+            // Still unfolded once its last change is discarded: no empty list.
             if row.show_files
                 && let Some(Ok(status)) = &row.status
+                && !status.files.is_empty()
             {
                 file_list(ui, p, index, row, &status.files, requests);
             }
