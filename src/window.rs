@@ -121,6 +121,33 @@ struct ConfirmBranches {
     groups: Vec<Group<BranchItem>>,
 }
 
+struct DiscardItem {
+    change: Change,
+    selected: bool,
+}
+
+struct ConfirmDiscard {
+    group: Group<DiscardItem>,
+    counts: HashMap<String, (u32, u32)>,
+}
+
+fn discard_confirm(index: usize, row: &Row, files: &[Change]) -> ConfirmDiscard {
+    ConfirmDiscard {
+        group: Group {
+            index,
+            repo: row.repo.name.clone(),
+            items: files
+                .iter()
+                .map(|change| DiscardItem {
+                    change: change.clone(),
+                    selected: true,
+                })
+                .collect(),
+        },
+        counts: row.counts.clone(),
+    }
+}
+
 /// Local branches whose PR is merged, except those checked out here or in a worktree,
 /// which git refuses to delete.
 fn merged_branches(row: &Row, status: &RepoStatus) -> Vec<(String, Pr)> {
@@ -389,6 +416,8 @@ enum Request {
     RemoveWorktrees(Vec<git::Removal>),
     AskDeleteBranches(ConfirmBranches),
     DeleteBranches(Vec<String>),
+    AskDiscard(ConfirmDiscard),
+    Discard(Vec<Change>),
     Refresh,
 }
 
@@ -464,6 +493,7 @@ struct App {
     confirm: Option<ConfirmRemove>,
     confirm_clean: Option<ConfirmClean>,
     confirm_branches: Option<ConfirmBranches>,
+    confirm_discard: Option<ConfirmDiscard>,
     last_auto_fetch: Option<Instant>,
     auto_height: bool,
     // While the « Nettoyer » menu is open every worktree status is loaded, to tell which
@@ -522,6 +552,7 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
                 confirm: None,
                 confirm_clean: None,
                 confirm_branches: None,
+                confirm_discard: None,
                 last_auto_fetch: None,
                 auto_height: forced_height().is_none(),
                 want_worktree_status: false,
@@ -615,6 +646,7 @@ impl App {
             self.confirm = None;
             self.confirm_clean = None;
             self.confirm_branches = None;
+            self.confirm_discard = None;
             self.sizes.clear();
         }
         #[cfg(debug_assertions)]
@@ -735,10 +767,12 @@ impl App {
                         }
                     })
                 }
+                Request::Discard(changes) => git::discard(&path, &changes),
                 Request::Refresh
                 | Request::AskRemove(_)
                 | Request::AskClean(_)
-                | Request::AskDeleteBranches(_) => Ok(()),
+                | Request::AskDeleteBranches(_)
+                | Request::AskDiscard(_) => Ok(()),
             }
             .map_err(|e| e.to_string());
             let _ = tx.send(Msg::ActionDone {
@@ -1322,6 +1356,88 @@ impl App {
         }
     }
 
+    fn confirm_discard(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &mut self.confirm_discard else {
+            return;
+        };
+        let title = scope_title(
+            "Supprimer les modifications",
+            std::slice::from_ref(&confirm.group),
+        );
+        let decision = confirm_modal(
+            ctx,
+            "discard",
+            &title,
+            "Les fichiers modifiés reviennent à leur version du dernier commit, les nouveaux fichiers sont supprimés. Les fichiers ignorés par git ne bougent pas.",
+            |ui| {
+                let p = theme::palette(ui.ctx());
+                if confirm.group.items.len() > 1 {
+                    toggle_all_link(
+                        ui,
+                        confirm
+                            .group
+                            .items
+                            .iter_mut()
+                            .map(|i| &mut i.selected)
+                            .collect(),
+                    );
+                    ui.add_space(4.0);
+                }
+                let counts = &confirm.counts;
+                grouped_list(
+                    ui,
+                    p,
+                    std::slice::from_mut(&mut confirm.group),
+                    |ui, item| {
+                        let (_, word) = labels::change_label(item.change.kind);
+                        let (added, removed) =
+                            counts.get(&item.change.path).copied().unwrap_or_default();
+                        check_line(
+                            ui,
+                            p,
+                            &mut item.selected,
+                            RichText::new(&item.change.path),
+                            None,
+                            &format!("{}, {word}", item.change.path),
+                            |ui| {
+                                if removed > 0 {
+                                    ui.label(
+                                        RichText::new(format!("−{removed}")).small().color(p.red),
+                                    );
+                                }
+                                if added > 0 {
+                                    ui.label(
+                                        RichText::new(format!("+{added}")).small().color(p.sage),
+                                    );
+                                }
+                                ui.label(RichText::new(word).small().color(p.muted));
+                            },
+                        );
+                    },
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Irréversible : ce qui n'est pas commité sera perdu.")
+                        .color(p.red),
+                );
+                confirm.group.items.iter().filter(|i| i.selected).count()
+            },
+        );
+        if let Some(discard) = decision {
+            let confirm = self.confirm_discard.take().expect("checked above");
+            let changes: Vec<_> = confirm
+                .group
+                .items
+                .into_iter()
+                .filter(|item| item.selected)
+                .map(|item| item.change)
+                .collect();
+            if discard && !changes.is_empty() {
+                self.start(ctx, confirm.group.index, Request::Discard(changes));
+            }
+        }
+    }
+
     /// None while some worktree statuses are still loading.
     fn clean_all(&self) -> Option<Option<ConfirmClean>> {
         let pending = self
@@ -1402,6 +1518,7 @@ impl App {
                 Request::AskRemove(confirm) => self.confirm = Some(confirm),
                 Request::AskClean(confirm) => self.confirm_clean = Some(confirm),
                 Request::AskDeleteBranches(confirm) => self.confirm_branches = Some(confirm),
+                Request::AskDiscard(confirm) => self.confirm_discard = Some(confirm),
                 request => self.start(ui.ctx(), index, request),
             }
         }
@@ -1497,7 +1614,7 @@ fn lane(ui: &mut Ui, index: usize, row: &mut Row, requests: &mut Vec<(usize, Req
             if row.show_files
                 && let Some(Ok(status)) = &row.status
             {
-                file_list(ui, p, &row.repo.path, &status.files, &row.counts);
+                file_list(ui, p, index, row, &status.files, requests);
             }
             // Still unfolded once its last worktree is gone: no empty frame.
             if row.show_worktrees && !row.worktrees.is_empty() {
@@ -1682,11 +1799,33 @@ const WORKTREE_LIST_HEIGHT: f32 = 7.0 * 34.0;
 fn file_list(
     ui: &mut Ui,
     p: &Palette,
-    repo: &Path,
+    index: usize,
+    row: &Row,
     files: &[Change],
-    counts: &HashMap<String, (u32, u32)>,
+    requests: &mut Vec<(usize, Request)>,
 ) {
+    let (repo, counts) = (&row.repo.path, &row.counts);
     ui.add_space(4.0);
+    let bar = vec2(ui.available_width(), 24.0);
+    ui.allocate_ui_with_layout(bar, Layout::right_to_left(Align::Center), |ui| {
+        // Room for the glyph painted over the leading spaces.
+        let label = format!("     Supprimer les modifications ({})", files.len());
+        let button = ui
+            .add_enabled(
+                !row.busy,
+                egui::Button::new(RichText::new(label).small().color(p.red)),
+            )
+            .on_hover_text("Revenir au dernier commit : fichiers modifiés restaurés, nouveaux fichiers supprimés");
+        let glyph = Rect::from_center_size(
+            pos2(button.rect.left() + 13.0, button.rect.center().y),
+            vec2(10.0, 11.0),
+        );
+        paint_trash(ui, glyph, p.red);
+        if button.clicked() {
+            requests.push((index, Request::AskDiscard(discard_confirm(index, row, files))));
+        }
+    });
+    ui.add_space(2.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     for change in files.iter().take(FILES_SHOWN) {
         let (letter, word) = labels::change_label(change.kind);
@@ -1700,7 +1839,9 @@ fn file_list(
         let deleted = change.kind == git::ChangeKind::Deleted;
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-        if response.hovered() && !deleted {
+        // The pointer, not the response: over the cross, the line itself is not hovered.
+        let pointed = ui.rect_contains_pointer(rect);
+        if pointed && !deleted {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), p.raised);
         }
@@ -1709,6 +1850,16 @@ fn file_list(
                 .max_rect(rect.shrink2(vec2(6.0, 0.0)))
                 .layout(Layout::right_to_left(Align::Center)),
         );
+        if pointed && !row.busy {
+            let cross = icon_button(&mut child, p, 18.0, paint_cross, p.red)
+                .on_hover_text("Supprimer cette modification");
+            if cross.clicked() {
+                requests.push((
+                    index,
+                    Request::AskDiscard(discard_confirm(index, row, std::slice::from_ref(change))),
+                ));
+            }
+        }
         let (added, removed) = counts.get(&change.path).copied().unwrap_or_default();
         if removed > 0 {
             child.label(RichText::new(format!("−{removed}")).small().color(p.red));
@@ -2340,6 +2491,20 @@ impl eframe::App for App {
             {
                 self.confirm_clean = Some(confirm);
             }
+            if std::env::var_os("RAMO_DISCARD").is_some()
+                && self.confirm_discard.is_none()
+                && all_settled(&self.rows)
+                && let Some((index, row, files)) =
+                    self.rows
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, r)| match &r.status {
+                            Some(Ok(s)) if !s.files.is_empty() => Some((i, r, &s.files)),
+                            _ => None,
+                        })
+            {
+                self.confirm_discard = Some(discard_confirm(index, row, files));
+            }
             if std::env::var_os("RAMO_CONFIRM").is_some()
                 && self.confirm.is_none()
                 && let Some((index, wt)) = self.rows.iter().enumerate().find_map(|(i, r)| {
@@ -2377,6 +2542,7 @@ impl eframe::App for App {
         self.confirm_remove(&ctx);
         self.confirm_clean(&ctx);
         self.confirm_branches(&ctx);
+        self.confirm_discard(&ctx);
         if self.confirm.is_none() && self.confirm_clean.is_none() {
             // Measured again next time: the folders change.
             self.sizes.clear();

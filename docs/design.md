@@ -128,7 +128,11 @@ Option 1 was picked. A tray icon came first, then went: the window is the app.
   detail line, and the « Worktrees N » button, left of Fetch (2026-12-08; it was a small
   link in the detail line, hard to hit), unfold under the lane. The
   file list shows a status letter, the path and `+a −r` (`git diff HEAD --numstat`);
-  clicking a file opens it with `xdg-open`. Each linked worktree (`git worktree list`)
+  clicking a file opens it with `xdg-open`. « Supprimer les modifications (N) » heads the
+  list and each line shows a cross on hover (2026-12-09, for the files a pull of some back
+  ends leaves behind): both open a confirmation with ticked files, then untracked paths go
+  through `git clean -fd` and the others through `git restore --source=HEAD --staged
+  --worktree` (a rename also restores its source); ignored files are left alone. Each linked worktree (`git worktree list`)
   shows its folder, branch and state (in a bordered box seven rows high that scrolls on
   its own, so dozens of worktrees do not stretch the window), with « Tester ici »: the worktree is detached
   and the main checkout switches to its branch, since the local stack serves the main

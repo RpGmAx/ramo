@@ -20,6 +20,8 @@ pub struct RepoStatus {
 pub struct Change {
     pub path: String,
     pub kind: ChangeKind,
+    /// Where a renamed file came from.
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,12 +182,14 @@ pub fn parse_status_v2(out: &str) -> RepoStatus {
 }
 
 fn parse_change(line: &str) -> Option<Change> {
+    let mut from = None;
     let (path, kind) = match line.split_once(' ')? {
         ("?", path) => (path, ChangeKind::Untracked),
         ("u", rest) => (rest.splitn(10, ' ').nth(9)?, ChangeKind::Conflicted),
         ("2", rest) => {
-            let path = rest.splitn(9, ' ').nth(8)?;
-            (path.split('\t').next()?, ChangeKind::Renamed)
+            let (path, source) = rest.splitn(9, ' ').nth(8)?.split_once('\t')?;
+            from = Some(source.to_owned());
+            (path, ChangeKind::Renamed)
         }
         ("1", rest) => {
             let xy = rest.get(..2)?;
@@ -203,6 +207,7 @@ fn parse_change(line: &str) -> Option<Change> {
     Some(Change {
         path: path.to_owned(),
         kind,
+        from,
     })
 }
 
@@ -284,6 +289,29 @@ pub fn branches(repo: &Path) -> anyhow::Result<Branches> {
         ],
     )
     .map(|out| parse_branches(&out))
+}
+
+/// Untracked files and folders are deleted; every other change goes back to `HEAD`,
+/// index included.
+pub fn discard(repo: &Path, changes: &[Change]) -> anyhow::Result<()> {
+    let (untracked, tracked): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .partition(|c| c.kind == ChangeKind::Untracked);
+    let tracked: Vec<&str> = tracked
+        .iter()
+        .flat_map(|c| std::iter::once(c.path.as_str()).chain(c.from.as_deref()))
+        .collect();
+    if !tracked.is_empty() {
+        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+        args.extend(tracked);
+        git(repo, &args)?;
+    }
+    if !untracked.is_empty() {
+        let mut args = vec!["clean", "-f", "-d", "--"];
+        args.extend(untracked.iter().map(|c| c.path.as_str()));
+        git(repo, &args)?;
+    }
+    Ok(())
 }
 
 pub fn fetch(repo: &Path) -> anyhow::Result<()> {
@@ -580,10 +608,12 @@ mod tests {
                     Change {
                         path: "src/a.rs".into(),
                         kind: ChangeKind::Modified,
+                        from: None,
                     },
                     Change {
                         path: "notes.txt".into(),
                         kind: ChangeKind::Untracked,
+                        from: None,
                     },
                 ],
             }
@@ -613,6 +643,14 @@ u UU N... 100644 100644 100644 100644 aa bb cc both.rs\n\
                 ("staged.rs".into(), ChangeKind::Modified),
             ]
         );
+    }
+
+    #[test]
+    fn a_rename_keeps_its_original_path() {
+        let out = "2 R. N... 100644 100644 100644 aa aa R100 to.rs\tfrom dir/from.rs\n";
+        let change = &parse_status_v2(out).files[0];
+        assert_eq!(change.path, "to.rs");
+        assert_eq!(change.from.as_deref(), Some("from dir/from.rs"));
     }
 
     #[test]

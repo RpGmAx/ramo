@@ -204,3 +204,67 @@ fn status_on_missing_folder_names_it() {
 
     assert_eq!(err, format!("Dossier introuvable : {}", missing.display()));
 }
+
+fn changes(repo: &Path) -> Vec<git::Change> {
+    git::status(repo).unwrap().files
+}
+
+#[test]
+fn discard_restores_tracked_files_and_removes_new_ones() {
+    let f = fixture();
+    commit(&f.a, "kept.txt", "kept");
+    std::fs::write(f.a.join("README"), "edited").unwrap();
+    std::fs::remove_file(f.a.join("kept.txt")).unwrap();
+    std::fs::write(f.a.join("staged.txt"), "new").unwrap();
+    run(&f.a, &["add", "staged.txt"]);
+    std::fs::create_dir(f.a.join("cache")).unwrap();
+    std::fs::write(f.a.join("cache/junk.lock"), "junk").unwrap();
+
+    git::discard(&f.a, &changes(&f.a)).unwrap();
+
+    assert_eq!(changes(&f.a), []);
+    assert_eq!(
+        std::fs::read_to_string(f.a.join("README")).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.a.join("kept.txt")).unwrap(),
+        "kept"
+    );
+    assert!(!f.a.join("staged.txt").exists());
+    assert!(!f.a.join("cache").exists());
+}
+
+#[test]
+fn discard_undoes_a_rename() {
+    let f = fixture();
+    run(&f.a, &["mv", "README", "README.md"]);
+
+    git::discard(&f.a, &changes(&f.a)).unwrap();
+
+    assert_eq!(changes(&f.a), []);
+    assert!(f.a.join("README").exists());
+    assert!(!f.a.join("README.md").exists());
+}
+
+#[test]
+fn discard_leaves_the_other_files_alone() {
+    let f = fixture();
+    commit(&f.a, "other.txt", "other");
+    std::fs::write(f.a.join("README"), "edited").unwrap();
+    std::fs::write(f.a.join("other.txt"), "mine").unwrap();
+    std::fs::write(f.a.join("draft.txt"), "draft").unwrap();
+    let readme: Vec<_> = changes(&f.a)
+        .into_iter()
+        .filter(|c| c.path == "README")
+        .collect();
+
+    git::discard(&f.a, &readme).unwrap();
+
+    let left: Vec<_> = changes(&f.a).into_iter().map(|c| c.path).collect();
+    assert_eq!(left, ["other.txt", "draft.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(f.a.join("other.txt")).unwrap(),
+        "mine"
+    );
+}

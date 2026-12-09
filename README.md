@@ -45,7 +45,9 @@ terminal).
   VS Code : `git pull` puis `git push`, ou `git push -u origin <branche>` pour publier.
   **Fetch** fait un `git fetch --prune`.
 - **Les fichiers modifiés** se déplient sous le dépôt, avec leur statut et le nombre de
-  lignes ajoutées ou retirées ; un clic ouvre le fichier.
+  lignes ajoutées ou retirées ; un clic ouvre le fichier. « Supprimer les modifications »
+  remet le dépôt au dernier commit (fichiers modifiés restaurés, nouveaux fichiers
+  supprimés), et la croix d'une ligne fait de même pour ce fichier seul, après confirmation.
 - **Les worktrees** se déplient avec le bouton « Worktrees N », à côté de Fetch : leur
   branche, leur état, la date de leur dernière modification (en ambre au-delà de deux semaines) et l'état de leur PR.
   - « Tester ici » passe la branche du worktree dans le checkout principal, pour la
