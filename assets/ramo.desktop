@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ramo
+Comment=The branches and worktrees of your git repos, kept tidy
+Comment[fr]=Branches et worktrees de vos dépôts git, et leur ménage
+Exec=ramo
+Icon=ramo
+Terminal=false
+Categories=Development;RevisionControl;
