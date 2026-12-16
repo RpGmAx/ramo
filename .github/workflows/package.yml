@@ -24,9 +24,24 @@ jobs:
             target: macos
             artifact: dist/ramo-macos.dmg
     runs-on: ${{ matrix.os }}
+    env:
+      # Useless here, and several times the size of the cache.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
+      - name: Compiled dependencies of former runs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.*', '.cargo/*') }}
+          restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
       - name: Linux packaging tools
         if: runner.os == 'Linux'
         run: |
