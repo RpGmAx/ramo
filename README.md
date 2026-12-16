@@ -114,4 +114,5 @@ your coding agent.
 
 [egui](https://github.com/emilk/egui) for the window. The
 [Fira Sans](https://github.com/mozilla/Fira) font is under the SIL Open Font License
-([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
+([assets/fonts/OFL.txt](assets/fonts/OFL.txt)). Ramo itself is under the
+[MIT licence](LICENSE).
