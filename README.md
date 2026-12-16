@@ -104,8 +104,8 @@ scripts/package.sh all        # everything this machine can build
 scripts/make-icons.sh         # icons again, from assets/ramo.svg
 ```
 
-The `package` workflow builds the three packages, each on its own system. Pushing a `v*` tag
-also publishes them as a release.
+The `package` workflow builds the three packages, each on its own system, at each push to
+`main`. Pushing a `v*` tag publishes the packages of that commit as a release.
 
 See also [Varco](https://github.com/RpGmAx/varco), temporary SSH access to another PC for
 your coding agent.

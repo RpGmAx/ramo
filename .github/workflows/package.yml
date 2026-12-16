@@ -1,5 +1,6 @@
 # Builds the AppImage, the Windows exe and the macOS dmg on their own systems.
-# A v* tag also publishes them as a GitHub release; otherwise they are run artifacts.
+# A v* tag publishes those already built and tested for the same commit of main: building them
+# again would wait for a Mac a second time.
 name: package
 
 on:
@@ -10,6 +11,7 @@ on:
 
 jobs:
   build:
+    if: "!startsWith(github.ref, 'refs/tags/')"
     strategy:
       fail-fast: false
       matrix:
@@ -68,15 +70,41 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: dist/*
+      - name: Wait for the packages of this commit
+        id: main
+        timeout-minutes: 300
+        run: |
+          while true; do
+            read -r run state result < <(gh run list --workflow package.yml --branch main \
+              --event push --commit "$GITHUB_SHA" --limit 1 --json databaseId,status,conclusion \
+              --jq '.[0] // {} | "\(.databaseId // "none") \(.status // "missing") \(.conclusion)"') || true
+            echo "run $run: $state $result"
+            if [ "$state" = completed ]; then
+              [ "$result" != success ] || break
+              # GitHub cancels a job it finds no machine for, often a Mac. Only that is tried again.
+              failed=$(gh run view "$run" --json jobs --jq '[.jobs[] | select(.conclusion == "failure")] | length')
+              if [ "$result" != failure ] || [ "$failed" != 0 ]; then
+                echo "::error::Run $run of main did not succeed: nothing is published."
+                exit 1
+              fi
+              gh run rerun "$run" --failed
+            fi
+            sleep 30
+          done
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Publish them
+        env:
+          RUN: ${{ steps.main.outputs.run }}
+        run: |
+          for target in linux windows macos; do
+            gh run download "$RUN" --name "$target" --dir dist
+          done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" dist/*
