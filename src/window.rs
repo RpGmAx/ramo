@@ -561,6 +561,7 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     last_refresh: Option<Instant>,
+    focused: bool,
     picking: bool,
     confirm: Option<ConfirmRemove>,
     confirm_clean: Option<ConfirmClean>,
@@ -639,6 +640,7 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
                 tx,
                 rx,
                 last_refresh: None,
+                focused: true,
                 picking: false,
                 confirm: None,
                 confirm_clean: None,
@@ -2770,13 +2772,13 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = theme::palette(&ctx);
         self.drain();
-        if !self.sources.is_empty()
-            && self
-                .last_refresh
-                .is_none_or(|t| t.elapsed() >= REFRESH_EVERY)
-        {
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let since_refresh = self.last_refresh.map(|t| t.elapsed());
+        let regained = focused && !self.focused;
+        if !self.sources.is_empty() && refresh_due(since_refresh, focused, regained) {
             self.refresh(&ctx);
         }
+        self.focused = focused;
         if !self.rows.is_empty()
             && self
                 .last_auto_fetch
@@ -2884,6 +2886,15 @@ impl eframe::App for App {
     }
 }
 
+/// Polling waits while the window is in the background, but a refresh asked for (none
+/// since) still runs: it follows an action or a change of sources.
+fn refresh_due(since_last: Option<Duration>, focused: bool, regained: bool) -> bool {
+    match since_last {
+        None => true,
+        Some(elapsed) => focused && (regained || elapsed >= REFRESH_EVERY),
+    }
+}
+
 fn source_label(path: &Path) -> String {
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(relative) => format!("~/{}", relative.display()),
@@ -2937,4 +2948,28 @@ fn debug_snapshot(ctx: &egui::Context, rows: &[Row]) {
             std::process::exit(0);
         }),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polls_only_while_focused() {
+        let due = Some(REFRESH_EVERY);
+        assert!(refresh_due(due, true, false));
+        assert!(!refresh_due(due, false, false));
+    }
+
+    #[test]
+    fn regaining_focus_refreshes_at_once() {
+        let recent = Some(Duration::from_secs(1));
+        assert!(refresh_due(recent, true, true));
+        assert!(!refresh_due(recent, true, false));
+    }
+
+    #[test]
+    fn a_requested_refresh_runs_in_the_background() {
+        assert!(refresh_due(None, false, false));
+    }
 }
