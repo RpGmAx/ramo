@@ -84,6 +84,8 @@ pub(crate) fn run_program(
     let stderr = read_to_string_in_thread(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
+    // Git mostly answers within a millisecond: a fixed 20 ms poll would cost each call 20 ms.
+    let mut pause = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -98,7 +100,8 @@ pub(crate) fn run_program(
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
     };
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
@@ -752,6 +755,22 @@ u UU N... 100644 100644 100644 100644 aa bb cc both.rs\n\
 
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(err.contains("timed out"), "error: {err}");
+    }
+
+    #[test]
+    fn fast_command_returns_without_a_full_poll_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        // Best of several runs: a loaded machine can slow one spawn down.
+        let fastest = (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                run_program("git", dir.path(), &["--version"], GIT_TIMEOUT).unwrap();
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+
+        assert!(fastest < Duration::from_millis(10), "took {fastest:?}");
     }
 
     #[test]
