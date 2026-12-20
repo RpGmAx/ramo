@@ -1826,7 +1826,7 @@ fn lane(ui: &mut Ui, index: usize, row: &mut Row, requests: &mut Vec<(usize, Req
                         requests.push((index, Request::Refresh));
                     }
                     if row.busy {
-                        ui.spinner();
+                        busy_indicator(ui);
                         if let Some((done, total)) = row.progress {
                             ui.label(
                                 RichText::new(format!("{done}/{total}"))
@@ -1948,6 +1948,36 @@ fn fetch_button(ui: &mut Ui, p: &Palette) -> egui::Response {
         "Fetch: get what is new without touching the branch",
         "Fetch : récupérer les nouveautés sans toucher à la branche",
     ))
+}
+
+/// Stands in for `ui.spinner()`, which repaints the window at every frame for as long as it
+/// shows: this one moves in steps, eight times a second.
+fn busy_indicator(ui: &mut Ui) {
+    const DOTS: usize = 8;
+    const STEP: f64 = 0.125;
+    let size = ui.style().spacing.interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let time = ui.input(|i| i.time);
+    // Just past the next step, so that the frame it wakes shows that step.
+    ui.ctx().request_repaint_after(Duration::from_secs_f64(
+        STEP - time.rem_euclid(STEP) + 0.002,
+    ));
+    let head = (time / STEP) as usize % DOTS;
+    let color = ui.visuals().strong_text_color();
+    let radius = size * 0.5 - 3.0;
+    for dot in 0..DOTS {
+        let age = (head + DOTS - dot) % DOTS;
+        let angle = dot as f32 / DOTS as f32 * std::f32::consts::TAU;
+        ui.painter().circle_filled(
+            rect.center() + radius * vec2(angle.cos(), angle.sin()),
+            2.0,
+            color.gamma_multiply(1.0 - age as f32 / DOTS as f32),
+        );
+    }
 }
 
 fn worktrees_button(ui: &mut Ui, p: &Palette, count: usize, open: bool) -> egui::Response {
