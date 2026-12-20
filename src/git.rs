@@ -760,17 +760,33 @@ u UU N... 100644 100644 100644 100644 aa bb cc both.rs\n\
     #[test]
     fn fast_command_returns_without_a_full_poll_interval() {
         let dir = tempfile::tempdir().unwrap();
-        // Best of several runs: a loaded machine can slow one spawn down.
-        let fastest = (0..5)
-            .map(|_| {
-                let started = Instant::now();
-                run_program("git", dir.path(), &["--version"], GIT_TIMEOUT).unwrap();
-                started.elapsed()
-            })
-            .min()
-            .unwrap();
+        // Best of several runs, against the same command run directly: starting a process
+        // alone can take longer than a poll interval on Windows.
+        let fastest = |run: &dyn Fn()| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    run();
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let direct = fastest(&|| {
+            Command::new("git")
+                .arg("--version")
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        });
+        let polled = fastest(&|| {
+            run_program("git", dir.path(), &["--version"], GIT_TIMEOUT).unwrap();
+        });
 
-        assert!(fastest < Duration::from_millis(10), "took {fastest:?}");
+        assert!(
+            polled < direct + Duration::from_millis(10),
+            "{polled:?} through run_program, {direct:?} directly"
+        );
     }
 
     #[test]
