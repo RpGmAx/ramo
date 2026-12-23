@@ -23,7 +23,9 @@ jobs:
           - os: windows-latest
             target: windows
             artifact: dist/ramo-x86_64.exe
-          - os: macos-latest
+          # GitHub often has no Apple Silicon Mac free, and cancels the job. The app is built for
+          # both processors either way. Intel Macs are due to go in autumn 2027.
+          - os: macos-15-intel
             target: macos
             artifact: dist/ramo-macos.dmg
     runs-on: ${{ matrix.os }}
@@ -43,8 +45,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.*', '.cargo/*') }}
-          restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.*', '.cargo/*') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
       - name: Linux packaging tools
         if: runner.os == 'Linux'
         run: |
