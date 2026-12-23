@@ -60,6 +60,16 @@ pub(crate) fn run_program(
     args: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    run_with_env(program, repo, args, &[], timeout)
+}
+
+fn run_with_env(
+    program: &str,
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<String> {
     if !repo.is_dir() {
         bail!(trf!(
             "Folder not found: {}",
@@ -75,6 +85,7 @@ pub(crate) fn run_program(
         // Background polling must not take .git/index.lock away from the user's own git commands.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GH_PROMPT_DISABLED", "1")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -348,7 +359,15 @@ pub fn last_fetch(repo: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-pub fn sync(repo: &Path) -> anyhow::Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Synced {
+    Done,
+    /// Git refused to pull over these changes, and left everything as it was.
+    Blocked(Vec<Change>),
+}
+
+pub fn sync(repo: &Path) -> anyhow::Result<Synced> {
     let status = status(repo)?;
     let Some(branch) = status.branch else {
         bail!(tr(
@@ -357,10 +376,105 @@ pub fn sync(repo: &Path) -> anyhow::Result<()> {
         ));
     };
     if status.upstream.is_none() {
-        return git(repo, &["push", "-u", "origin", &branch]).map(drop);
+        git(repo, &["push", "-u", "origin", &branch])?;
+        return Ok(Synced::Done);
     }
-    git(repo, &["pull"])?;
-    git(repo, &["push"]).map(drop)
+    if let Err(error) = git(repo, &["pull"]) {
+        match refused_pull(repo) {
+            Some(changes) if changes.is_empty() => {}
+            Some(changes) => return Ok(Synced::Blocked(changes)),
+            None => return Err(error),
+        }
+    }
+    git(repo, &["push"])?;
+    Ok(Synced::Done)
+}
+
+/// Drops the changes [`sync`] was blocked by, then syncs.
+pub fn sync_over(repo: &Path, changes: &[Change]) -> anyhow::Result<Synced> {
+    // Nothing is deleted for a sync that could not go through.
+    fetch(repo)?;
+    discard(repo, changes)?;
+    sync(repo)
+}
+
+/// After a failed pull: the changes it would have overwritten, none if there is in fact
+/// nothing to pull, or None if it failed for another reason.
+fn refused_pull(repo: &Path) -> Option<Vec<Change>> {
+    let files = status(repo).ok()?.files;
+    if files.is_empty() || files.iter().any(|c| c.kind == ChangeKind::Conflicted) {
+        return None;
+    }
+    // Only git's message tells why, and it is translated: asked again in English. A refused
+    // pull changes nothing, so it can be repeated.
+    let refusal = match run_with_env(
+        "git",
+        repo,
+        &["-c", "core.quotePath=false", "pull"],
+        &[("LC_ALL", "C")],
+        GIT_TIMEOUT,
+    ) {
+        Ok(_) => return Some(Vec::new()),
+        Err(e) => e.to_string(),
+    };
+    if refusal.contains("cannot pull with rebase") {
+        // Said before even looking at the remote, which may have nothing new.
+        fetch(repo).ok()?;
+        git(repo, &["rev-parse", "--verify", "--quiet", "@{upstream}"]).ok()?;
+        if status(repo).ok()?.behind == 0 {
+            return Some(Vec::new());
+        }
+        return Some(
+            files
+                .into_iter()
+                .filter(|c| c.kind != ChangeKind::Untracked)
+                .collect(),
+        );
+    }
+    let changes = overwritten_changes(&refusal, &files);
+    (!changes.is_empty()).then_some(changes)
+}
+
+/// The changes listed by git's "… would be overwritten by merge:" messages.
+fn overwritten_changes(refusal: &str, files: &[Change]) -> Vec<Change> {
+    let mut found: Vec<Change> = Vec::new();
+    let mut add = |change: Change| {
+        if !found.contains(&change) {
+            found.push(change);
+        }
+    };
+    // Whether the list being read is one of untracked files.
+    let mut list = None;
+    for line in refusal.lines() {
+        if line.starts_with("error: ") && line.ends_with(':') {
+            list = Some(line.contains("untracked"));
+        } else if let Some(name) = line.strip_prefix('\t') {
+            match list {
+                // The status only names the folder of new files, which may hold others.
+                Some(true) => add(Change {
+                    path: name.to_owned(),
+                    kind: ChangeKind::Untracked,
+                    from: None,
+                }),
+                Some(false) => files
+                    .iter()
+                    .filter(|c| c.path == name || c.from.as_deref() == Some(name))
+                    .for_each(|c| add(c.clone())),
+                None => {}
+            }
+        } else if line.starts_with("  ") && list == Some(false) {
+            // Staged files that stop a merge come on one line, separated by spaces.
+            let line = format!("{line} ");
+            files
+                .iter()
+                .filter(|c| c.kind != ChangeKind::Untracked)
+                .filter(|c| line.contains(&format!(" {} ", c.path)))
+                .for_each(|c| add(c.clone()));
+        } else {
+            list = None;
+        }
+    }
+    found
 }
 
 pub fn switch(repo: &Path, target: &str) -> anyhow::Result<()> {
@@ -591,6 +705,21 @@ pub fn delete_branches(
         |branch| delete_branch(main, branch),
         done,
     )
+}
+
+/// Removes the worktrees then the branches; a failure in the former does not stop the latter.
+pub fn clean(
+    main: &Path,
+    removals: &[Removal],
+    branches: &[String],
+    mut done: impl FnMut(usize),
+) -> anyhow::Result<()> {
+    let worktrees = remove_worktrees(main, removals, &mut done);
+    let branches = delete_branches(main, branches, |n| done(removals.len() + n));
+    match (worktrees, branches) {
+        (Err(a), Err(b)) => bail!("{a}\n{b}"),
+        (a, b) => a.and(b),
+    }
 }
 
 fn each_reporting<T>(

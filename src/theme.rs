@@ -172,6 +172,19 @@ pub fn install(ctx: &egui::Context) {
             style.spacing.button_padding = egui::vec2(12.0, 5.0);
             style.spacing.interact_size.y = 28.0;
             style.spacing.menu_margin = egui::Margin::same(8);
+            // A thin bar, there whenever there is something to scroll.
+            style.spacing.scroll = egui::style::ScrollStyle {
+                bar_width: 8.0,
+                floating_width: 5.0,
+                floating_allocated_width: 10.0,
+                handle_min_length: 28.0,
+                dormant_handle_opacity: 0.3,
+                active_handle_opacity: 0.4,
+                interact_handle_opacity: 0.6,
+                active_background_opacity: 0.0,
+                interact_background_opacity: 0.0,
+                ..egui::style::ScrollStyle::floating()
+            };
             style.visuals = visuals(theme, palette);
         });
     }

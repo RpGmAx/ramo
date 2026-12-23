@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Popup, PopupCloseBehavior,
     Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
-use ramo::git::{self, Borrow, Branches, Change, RepoStatus, Worktree};
+use ramo::git::{self, Borrow, Branches, Change, RepoStatus, Synced, Worktree};
 use ramo::github::{self, Pr, PrState};
 use ramo::labels::{self, Tone};
 use ramo::text::{Language, tr};
@@ -21,10 +21,14 @@ const REFRESH_EVERY: Duration = Duration::from_secs(5);
 const FETCH_EVERY: Duration = Duration::from_secs(5 * 60);
 const GAP: f32 = 10.0;
 const LANE_HEIGHT: f32 = 54.0;
-/// The strip's icon and buttons.
-const MIN_HEIGHT: f32 = 248.0;
+/// Until the user resizes the window.
+const DEFAULT_SIZE: [f32; 2] = [760.0, 560.0];
+/// Enough for the strip's buttons, and for a confirmation.
+const MIN_SIZE: [f32; 2] = [640.0, 400.0];
 /// Room left on the screen for a desktop panel.
 const SCREEN_RESERVE: f32 = 80.0;
+/// Below the cards.
+const BOTTOM: i8 = 4;
 
 enum Msg {
     Status {
@@ -35,7 +39,7 @@ enum Msg {
     ActionDone {
         generation: u64,
         index: usize,
-        result: Result<(), String>,
+        result: Result<Synced, String>,
     },
     Progress {
         generation: u64,
@@ -94,7 +98,8 @@ impl ConfirmRemove {
 }
 
 struct CleanItem {
-    path: PathBuf,
+    /// None for a branch without a worktree.
+    path: Option<PathBuf>,
     branch: String,
     pr: Pr,
     dirty: u32,
@@ -115,6 +120,7 @@ struct Group<T> {
 }
 
 struct ConfirmClean {
+    everything: bool,
     groups: Vec<Group<CleanItem>>,
     delete_branches: bool,
 }
@@ -131,6 +137,17 @@ struct DiscardItem {
 struct ConfirmDiscard {
     group: Group<DiscardItem>,
     counts: HashMap<String, (u32, u32)>,
+}
+
+struct BlockedRepo {
+    changes: Vec<Change>,
+    counts: HashMap<String, (u32, u32)>,
+    selected: bool,
+}
+
+/// One item per group: a repo is synced over all its blocking changes, or not at all.
+struct ConfirmSync {
+    groups: Vec<Group<BlockedRepo>>,
 }
 
 fn discard_confirm(index: usize, row: &Row, files: &[Change]) -> ConfirmDiscard {
@@ -186,7 +203,7 @@ fn clean_group(index: usize, row: &Row) -> Option<Group<CleanItem>> {
         .map(|(wt, branch, pr)| {
             let dirty = wt.status.as_ref().map_or(0, |s| s.changed);
             CleanItem {
-                path: wt.tree.path.clone(),
+                path: Some(wt.tree.path.clone()),
                 branch: branch.clone(),
                 pr: pr.clone(),
                 dirty,
@@ -194,6 +211,26 @@ fn clean_group(index: usize, row: &Row) -> Option<Group<CleanItem>> {
                 selected: dirty == 0,
             }
         })
+        .collect();
+    (!items.is_empty()).then(|| Group {
+        index,
+        repo: row.repo.name.clone(),
+        items,
+    })
+}
+
+/// The merged worktrees, then the merged branches that have none.
+fn everything_group(index: usize, row: &Row) -> Option<Group<CleanItem>> {
+    let worktrees = clean_group(index, row).into_iter().flat_map(|g| g.items);
+    let branches = branch_group(index, row).into_iter().flat_map(|g| g.items);
+    let items: Vec<_> = worktrees
+        .chain(branches.map(|item| CleanItem {
+            path: None,
+            branch: item.name,
+            pr: item.pr,
+            dirty: 0,
+            selected: true,
+        }))
         .collect();
     (!items.is_empty()).then(|| Group {
         index,
@@ -224,6 +261,7 @@ fn branch_group(index: usize, row: &Row) -> Option<Group<BranchItem>> {
 impl ConfirmClean {
     fn new(groups: Vec<Group<CleanItem>>) -> Option<Self> {
         (!groups.is_empty()).then_some(Self {
+            everything: false,
             groups,
             delete_branches: true,
         })
@@ -234,11 +272,23 @@ impl ConfirmClean {
             .items
             .iter()
             .filter(|item| item.selected)
-            .map(|item| git::Removal {
-                path: item.path.clone(),
-                force: item.dirty > 0,
-                branch: self.delete_branches.then(|| item.branch.clone()),
+            .filter_map(|item| {
+                Some(git::Removal {
+                    path: item.path.clone()?,
+                    force: item.dirty > 0,
+                    branch: self.delete_branches.then(|| item.branch.clone()),
+                })
             })
+            .collect()
+    }
+
+    /// The ticked branches that have no worktree.
+    fn lone_branches(group: &Group<CleanItem>) -> Vec<String> {
+        group
+            .items
+            .iter()
+            .filter(|item| item.selected && item.path.is_none())
+            .map(|item| item.branch.clone())
             .collect()
     }
 }
@@ -417,13 +467,55 @@ fn check_line(
     });
 }
 
-/// The frame, title, intro and Annuler / Supprimer (n) shared by the confirmations;
-/// `body` returns how many lines are ticked. Some(true) to go ahead.
+/// A changed file to read, not to tick: its path, cut to fit, and its details.
+fn change_line(
+    ui: &mut Ui,
+    p: &Palette,
+    indented: bool,
+    counts: &HashMap<String, (u32, u32)>,
+    change: &Change,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    change_details(&mut row, p, counts, change);
+    row.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if indented {
+            ui.add_space(24.0);
+        }
+        ui.add(egui::Label::new(RichText::new(&change.path).color(p.text)).truncate())
+            .on_hover_text(&change.path);
+    });
+}
+
+/// The lines added and removed by a change, and what it is, from right to left.
+fn change_details(ui: &mut Ui, p: &Palette, counts: &HashMap<String, (u32, u32)>, change: &Change) {
+    let (added, removed) = counts.get(&change.path).copied().unwrap_or_default();
+    if removed > 0 {
+        ui.label(RichText::new(format!("−{removed}")).small().color(p.red));
+    }
+    if added > 0 {
+        ui.label(RichText::new(format!("+{added}")).small().color(p.sage));
+    }
+    let (_, word) = labels::change_label(change.kind);
+    ui.label(RichText::new(word).small().color(p.muted));
+}
+
+fn delete_label(count: usize) -> String {
+    trf!("Delete ({count})", "Supprimer ({count})")
+}
+
+/// The frame, title, intro, Cancel and red button shared by the confirmations; `body` returns
+/// how many items are ticked, which `go` puts on that button. Some(true) to go ahead.
 fn confirm_modal(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     intro: &str,
+    go: fn(usize) -> String,
     body: impl FnOnce(&mut Ui) -> usize,
 ) -> Option<bool> {
     let p = theme::palette(ctx);
@@ -446,13 +538,10 @@ fn confirm_modal(
             let selected = body(ui);
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let remove = egui::Button::new(
-                    strong(trf!("Delete ({selected})", "Supprimer ({selected})"))
-                        .color(Color32::WHITE),
-                )
-                .fill(p.red)
-                .stroke(Stroke::NONE)
-                .min_size(vec2(124.0, 32.0));
+                let remove = egui::Button::new(strong(go(selected)).color(Color32::WHITE))
+                    .fill(p.red)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(124.0, 32.0));
                 if ui.add_enabled(selected > 0, remove).clicked() {
                     decision = Some(true);
                 }
@@ -467,7 +556,6 @@ fn confirm_modal(
                 }
             });
         });
-    need_height(ctx, modal.response.rect.height() + 40.0);
     if modal.should_close() && decision.is_none() {
         decision = Some(false);
     }
@@ -480,12 +568,16 @@ const PRS_EVERY: Duration = Duration::from_secs(120);
 enum Request {
     Fetch,
     Sync,
+    SyncOver(Vec<Change>),
     Switch(String),
     Borrow(PathBuf),
     GiveBack,
     AskRemove(ConfirmRemove),
     AskClean(ConfirmClean),
-    RemoveWorktrees(Vec<git::Removal>),
+    Clean {
+        removals: Vec<git::Removal>,
+        branches: Vec<String>,
+    },
     AskDeleteBranches(ConfirmBranches),
     DeleteBranches(Vec<String>),
     AskDiscard(ConfirmDiscard),
@@ -522,6 +614,9 @@ struct Row {
     prs_asked: Option<Instant>,
     loading: bool,
     busy: bool,
+    syncing: bool,
+    // The changes the last sync was blocked by, until the question about them is asked.
+    blocked: Option<Vec<Change>>,
     progress: Option<(usize, usize)>,
     error: Option<String>,
     filter: String,
@@ -545,6 +640,8 @@ fn new_row(repo: &Repo) -> Row {
         prs_asked: None,
         loading: false,
         busy: false,
+        syncing: false,
+        blocked: None,
         progress: None,
         error: None,
         filter: String::new(),
@@ -567,16 +664,16 @@ struct App {
     confirm_clean: Option<ConfirmClean>,
     confirm_branches: Option<ConfirmBranches>,
     confirm_discard: Option<ConfirmDiscard>,
+    confirm_sync: Option<ConfirmSync>,
     last_auto_fetch: Option<Instant>,
-    auto_height: bool,
     // While the "Clean up" menu is open every worktree status is loaded, to tell which
     // merged worktrees still have uncommitted work.
     want_worktree_status: bool,
     // Worktree folder sizes while a removal is being confirmed; None while measured.
     sizes: HashMap<PathBuf, Option<u64>>,
-    // The last height asked of the window, and how many tries are left to get it: none once
-    // obtained, so that a manual resize holds until the content changes.
-    fitted: (f32, u8),
+    window_size: [f32; 2],
+    // Since when the window has a size that is not saved yet.
+    resized: Option<Instant>,
     icon: egui::TextureHandle,
     // The source whose repos are at the top of the list, named in the header.
     heading: usize,
@@ -589,6 +686,7 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
     } else {
         overrides
     };
+    let window_size = initial_size();
     let icon = egui::IconData {
         rgba: include_bytes!("../assets/icons/ramo-128.rgba").to_vec(),
         width: 128,
@@ -603,8 +701,8 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
                 env!("CARGO_PKG_VERSION")
             ))
             .with_app_id(desktop::APP_ID)
-            .with_inner_size([760.0, forced_height().unwrap_or(380.0)])
-            .with_min_inner_size([640.0, MIN_HEIGHT])
+            .with_inner_size(window_size)
+            .with_min_inner_size(MIN_SIZE)
             .with_decorations(false)
             .with_transparent(true)
             // Windows, macOS and X11 use it; Wayland takes the desktop file's icon instead.
@@ -646,11 +744,12 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
                 confirm_clean: None,
                 confirm_branches: None,
                 confirm_discard: None,
+                confirm_sync: None,
                 last_auto_fetch: None,
-                auto_height: forced_height().is_none(),
                 want_worktree_status: false,
                 sizes: HashMap::new(),
-                fitted: (0.0, 0),
+                window_size,
+                resized: None,
                 icon: cc.egui_ctx.load_texture(
                     "icon",
                     image,
@@ -666,7 +765,15 @@ pub fn run(overrides: Vec<PathBuf>) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Dev aid: `RAMO_HEIGHT` sets the window height and turns its fitting to the content off.
+fn initial_size() -> [f32; 2] {
+    let [width, height] = source::saved_window_size(&source::config_file()).unwrap_or(DEFAULT_SIZE);
+    [
+        width.max(MIN_SIZE[0]),
+        forced_height().unwrap_or(height).max(MIN_SIZE[1]),
+    ]
+}
+
+/// Dev aid: `RAMO_HEIGHT` sets the window height, and no size is saved.
 fn forced_height() -> Option<f32> {
     #[cfg(debug_assertions)]
     if let Some(h) = std::env::var("RAMO_HEIGHT")
@@ -678,26 +785,14 @@ fn forced_height() -> Option<f32> {
     None
 }
 
-fn overlay_id() -> egui::Id {
-    egui::Id::unique("overlay-height")
-}
-
 /// A confirmation stays inside a narrow window.
 fn modal_width(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().width() - 80.0).min(460.0)
 }
 
-/// A confirmation's list shrinks before the window has to grow for it.
+/// What is left of the window for a confirmation's list, so that its buttons stay in sight.
 fn modal_list_height(ctx: &egui::Context) -> f32 {
-    (ctx.content_rect().height() - 260.0).clamp(100.0, 300.0)
-}
-
-/// A popup or modal asks the window to be at least this tall while it is open.
-fn need_height(ctx: &egui::Context, height: f32) {
-    ctx.data_mut(|d| {
-        let need = d.get_temp_mut_or_default::<f32>(overlay_id());
-        *need = need.max(height);
-    });
+    (ctx.content_rect().height() - 360.0).clamp(40.0, 300.0)
 }
 
 impl App {
@@ -742,11 +837,13 @@ impl App {
             self.generation += 1;
             for row in &mut rows {
                 (row.busy, row.loading, row.progress) = (false, false, None);
+                (row.syncing, row.blocked) = (false, None);
             }
             self.confirm = None;
             self.confirm_clean = None;
             self.confirm_branches = None;
             self.confirm_discard = None;
+            self.confirm_sync = None;
             self.sizes.clear();
         }
         #[cfg(debug_assertions)]
@@ -829,19 +926,22 @@ impl App {
             return;
         }
         row.busy = true;
+        row.syncing = matches!(request, Request::Sync | Request::SyncOver(_));
         row.error = None;
         let path = row.repo.path.clone();
         let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
+            let mut synced = Synced::Done;
             let result = match request {
                 Request::Fetch => git::fetch(&path),
-                Request::Sync => git::sync(&path),
+                Request::Sync => git::sync(&path).map(|s| synced = s),
+                Request::SyncOver(changes) => git::sync_over(&path, &changes).map(|s| synced = s),
                 Request::Switch(target) => git::switch(&path, &target),
                 Request::Borrow(worktree) => git::borrow(&path, &worktree),
                 Request::GiveBack => git::give_back(&path),
-                Request::RemoveWorktrees(removals) => {
-                    let total = removals.len();
-                    git::remove_worktrees(&path, &removals, |done| {
+                Request::Clean { removals, branches } => {
+                    let total = removals.len() + branches.len();
+                    git::clean(&path, &removals, &branches, |done| {
                         if total > 1 {
                             let _ = tx.send(Msg::Progress {
                                 generation,
@@ -874,6 +974,7 @@ impl App {
                 | Request::AskDeleteBranches(_)
                 | Request::AskDiscard(_) => Ok(()),
             }
+            .map(|()| synced)
             .map_err(|e| e.to_string());
             let _ = tx.send(Msg::ActionDone {
                 generation,
@@ -959,8 +1060,13 @@ impl App {
                 } if generation == self.generation => {
                     let row = &mut self.rows[index];
                     row.busy = false;
+                    row.syncing = false;
                     row.progress = None;
-                    row.error = result.err();
+                    match result {
+                        Ok(Synced::Done) => {}
+                        Ok(Synced::Blocked(changes)) => row.blocked = Some(changes),
+                        Err(e) => row.error = Some(e),
+                    }
                     self.last_refresh = None;
                 }
                 Msg::Progress {
@@ -1063,6 +1169,7 @@ impl App {
                 self.start(&ctx, index, Request::Fetch);
             }
         }
+        self.sync_all(ui);
         let clean = shell::strip_button(ui, tr("Clean up", "Nettoyer"), shell::paint_scissors)
             .on_hover_text(
                 tr("Delete at once, in every repo, the worktrees and branches whose PR is merged", "Supprimer d'un coup, dans tous les dépôts, les worktrees et les branches dont la PR est mergée"),
@@ -1080,6 +1187,33 @@ impl App {
                 let worktrees: usize = self.rows.iter().map(|r| merged_worktrees(r).count()).sum();
                 let ready = self.clean_all();
                 let pending = worktrees > 0 && ready.is_none();
+                let prune = self.prune_all();
+                let branches: usize = prune
+                    .as_ref()
+                    .map_or(0, |c| c.groups.iter().map(|g| g.items.len()).sum());
+                let checking = tr(
+                    "Checking the worktrees for changed files…",
+                    "Vérification des fichiers modifiés des worktrees…",
+                );
+                let all = worktrees + branches;
+                let entry = ui
+                    .add_enabled(
+                        all > 0 && !pending,
+                        egui::Button::new(trf!("Everything merged ({all})", "Tout ({all})")),
+                    )
+                    .on_hover_text(tr(
+                        "The merged worktrees and branches, in one go",
+                        "Les worktrees et les branches mergés, en une seule fois",
+                    ))
+                    .on_disabled_hover_text(match pending {
+                        true => checking,
+                        false => tr("Nothing merged to delete", "Rien de mergé à supprimer"),
+                    });
+                if entry.clicked() {
+                    self.confirm_clean = self.everything().flatten();
+                    ui.close();
+                }
+                ui.separator();
                 let entry = ui
                     .add_enabled(
                         worktrees > 0 && !pending,
@@ -1089,10 +1223,7 @@ impl App {
                         )),
                     )
                     .on_disabled_hover_text(if pending {
-                        tr(
-                            "Checking the worktrees for changed files…",
-                            "Vérification des fichiers modifiés des worktrees…",
-                        )
+                        checking
                     } else {
                         tr(
                             "No worktree whose PR is merged",
@@ -1103,10 +1234,6 @@ impl App {
                     self.confirm_clean = ready.flatten();
                     ui.close();
                 }
-                let prune = self.prune_all();
-                let branches: usize = prune
-                    .as_ref()
-                    .map_or(0, |c| c.groups.iter().map(|g| g.items.len()).sum());
                 let entry = ui
                     .add_enabled(
                         branches > 0,
@@ -1129,6 +1256,36 @@ impl App {
             self.want_worktree_status = open;
             if open {
                 self.last_refresh = None;
+            }
+        }
+    }
+
+    fn sync_all(&mut self, ui: &mut Ui) {
+        let (indexes, names): (Vec<_>, Vec<_>) = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.busy)
+            .filter(|(_, row)| matches!(&row.status, Some(Ok(s)) if labels::to_sync(s)))
+            .map(|(index, row)| (index, row.repo.name.as_str()))
+            .unzip();
+        let button = ui
+            .add_enabled_ui(!indexes.is_empty(), |ui| {
+                shell::strip_button(ui, tr("Sync all", "Tout sync"), shell::paint_sync)
+            })
+            .inner
+            .on_hover_text(trf!(
+                "Pull then push the commits of: {}",
+                "Récupérer puis envoyer les commits de : {}",
+                names.join(", ")
+            ))
+            .on_disabled_hover_text(tr(
+                "No commit to pull or push",
+                "Aucun commit à récupérer ni à envoyer",
+            ));
+        if button.clicked() {
+            for index in indexes {
+                self.start(ui.ctx(), index, Request::Sync);
             }
         }
     }
@@ -1156,36 +1313,25 @@ impl App {
         if std::env::var_os("RAMO_SOURCES").is_some() {
             Popup::open_id(&ctx, Popup::default_response_id(&sources));
         }
-        let shown = Popup::menu(&sources)
+        Popup::menu(&sources)
             .align(egui::RectAlign::RIGHT_END)
             .gap(8.0)
             .show(|ui| {
                 menu_look(ui, p);
                 ui.set_min_width(312.0);
                 let mut remove = None;
-                for (index, source) in self.sources.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                // The rest of the menu.
+                const CHROME: f32 = 220.0;
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() - CHROME)
+                    .show(ui, |ui| {
                         ui.set_max_width(312.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(4.0);
-                            let cross = shell::bare_button(
-                                ui,
-                                p,
-                                tr("Remove this source", "Retirer cette source"),
-                                p.red,
-                                shell::paint_cross,
-                            );
-                            if cross.clicked() {
+                        for (index, source) in self.sources.iter().enumerate() {
+                            if source_line(ui, p, source) {
                                 remove = Some(index);
                             }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add_space(10.0);
-                                ui.add(egui::Label::new(source_label(&source.path)).truncate())
-                                    .on_hover_text(source.path.display().to_string());
-                            });
-                        });
+                        }
                     });
-                }
                 if let Some(index) = remove {
                     ui.close();
                     self.remove_source(index);
@@ -1238,9 +1384,6 @@ impl App {
                     );
                 });
             });
-        if let Some(shown) = shown {
-            need_height(&ctx, shown.response.rect.height() + 24.0);
-        }
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -1403,7 +1546,6 @@ impl App {
                     }
                 });
             });
-        need_height(ctx, modal.response.rect.height() + 40.0);
         if modal.should_close() && decision.is_none() {
             decision = Some(false);
         }
@@ -1413,11 +1555,14 @@ impl App {
                 self.start(
                     ctx,
                     confirm.index,
-                    Request::RemoveWorktrees(vec![git::Removal {
-                        path: confirm.path,
-                        force: confirm.dirty > 0,
-                        branch: confirm.branch.filter(|_| confirm.delete_branch),
-                    }]),
+                    Request::Clean {
+                        removals: vec![git::Removal {
+                            path: confirm.path,
+                            force: confirm.dirty > 0,
+                            branch: confirm.branch.filter(|_| confirm.delete_branch),
+                        }],
+                        branches: Vec::new(),
+                    },
                 );
             }
         }
@@ -1428,7 +1573,7 @@ impl App {
             let paths: Vec<_> = confirm
                 .groups
                 .iter()
-                .flat_map(|g| g.items.iter().map(|i| i.path.clone()))
+                .flat_map(|g| g.items.iter().filter_map(|i| i.path.clone()))
                 .collect();
             self.measure(ctx, paths.iter());
         }
@@ -1436,104 +1581,124 @@ impl App {
         let Some(confirm) = &mut self.confirm_clean else {
             return;
         };
-        let title = scope_title(
-            tr(
-                "Delete the merged worktrees",
-                "Supprimer les worktrees mergés",
+        let (what, intro) = match confirm.everything {
+            true => (
+                tr(
+                    "Delete everything merged",
+                    "Supprimer tout ce qui est mergé",
+                ),
+                tr(
+                    "Their PR is merged, their work is in the main branch. The ticked worktrees and branches will be deleted on this PC; the branches of the remote stay.",
+                    "Leur PR est mergée, leur travail est dans la branche principale. Les worktrees et branches cochés seront supprimés en local ; les branches du dépôt distant ne bougent pas.",
+                ),
             ),
-            &confirm.groups,
-        );
-        let decision = confirm_modal(
-            ctx,
-            "clean-worktrees",
-            &title,
-            tr(
-                "Their PR is merged, their work is in the main branch. The ticked folders will be deleted.",
-                "Leur PR est mergée, leur travail est dans la branche principale. Les dossiers cochés seront supprimés.",
+            false => (
+                tr(
+                    "Delete the merged worktrees",
+                    "Supprimer les worktrees mergés",
+                ),
+                tr(
+                    "Their PR is merged, their work is in the main branch. The ticked folders will be deleted.",
+                    "Leur PR est mergée, leur travail est dans la branche principale. Les dossiers cochés seront supprimés.",
+                ),
             ),
-            |ui| {
-                let p = theme::palette(ui.ctx());
-                toggle_all_link(
-                    ui,
-                    confirm
-                        .groups
-                        .iter_mut()
-                        .flat_map(|g| g.items.iter_mut().map(|i| &mut i.selected))
-                        .collect(),
-                );
-                ui.add_space(4.0);
-                grouped_list(ui, p, &mut confirm.groups, |ui, item| {
-                    check_line(
-                        ui,
-                        p,
-                        &mut item.selected,
-                        RichText::new(folder_name(&item.path))
-                            .font(FontId::new(13.0, theme::medium())),
-                        Some(RichText::new(&item.branch).font(FontId::new(13.0, theme::branch()))),
-                        &item.path.display().to_string(),
-                        |ui| {
-                            ui.label(
-                                RichText::new(match sizes.get(&item.path) {
-                                    Some(Some(bytes)) => labels::size_label(*bytes),
-                                    _ => "…".to_owned(),
-                                })
+        };
+        let title = scope_title(what, &confirm.groups);
+        let decision = confirm_modal(ctx, "clean-worktrees", &title, intro, delete_label, |ui| {
+            let p = theme::palette(ui.ctx());
+            toggle_all_link(
+                ui,
+                confirm
+                    .groups
+                    .iter_mut()
+                    .flat_map(|g| g.items.iter_mut().map(|i| &mut i.selected))
+                    .collect(),
+            );
+            ui.add_space(4.0);
+            grouped_list(ui, p, &mut confirm.groups, |ui, item| {
+                let branch = RichText::new(&item.branch).font(FontId::new(13.0, theme::branch()));
+                let (name, sub, hover) = match &item.path {
+                    Some(path) => (
+                        RichText::new(folder_name(path)).font(FontId::new(13.0, theme::medium())),
+                        Some(branch),
+                        path.display().to_string(),
+                    ),
+                    None => (branch, None, item.branch.clone()),
+                };
+                check_line(ui, p, &mut item.selected, name, sub, &hover, |ui| {
+                    if let Some(path) = &item.path {
+                        ui.label(
+                            RichText::new(match sizes.get(path) {
+                                Some(Some(bytes)) => labels::size_label(*bytes),
+                                _ => "…".to_owned(),
+                            })
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
+                    if item.dirty > 0 {
+                        ui.label(
+                            RichText::new(labels::files_label(item.dirty))
                                 .small()
-                                .color(p.muted),
-                            );
-                            if item.dirty > 0 {
-                                ui.label(
-                                    RichText::new(labels::files_label(item.dirty))
-                                        .small()
-                                        .color(p.red),
-                                );
-                            }
-                            pr_badge(ui, p, &item.pr);
-                        },
-                    );
+                                .color(p.red),
+                        );
+                    }
+                    pr_badge(ui, p, &item.pr);
                 });
+            });
+            let items = || confirm.groups.iter().flat_map(|g| &g.items);
+            if items().any(|item| item.path.is_some()) {
                 ui.add_space(8.0);
                 tick_line(
                     ui,
                     p,
                     &mut confirm.delete_branches,
-                    tr(
-                        "Delete their branches too",
-                        "Supprimer aussi leurs branches",
-                    ),
+                    match confirm.everything {
+                        true => tr(
+                            "Delete the branches of the worktrees too",
+                            "Supprimer aussi les branches des worktrees",
+                        ),
+                        false => tr(
+                            "Delete their branches too",
+                            "Supprimer aussi leurs branches",
+                        ),
+                    },
                 );
-                let items = || confirm.groups.iter().flat_map(|g| &g.items);
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(freed_label(
                         sizes,
-                        items().filter(|item| item.selected).map(|item| &item.path),
+                        items()
+                            .filter(|item| item.selected)
+                            .filter_map(|item| item.path.as_ref()),
                     ))
                     .color(p.text),
                 );
-                let dirty = items()
-                    .filter(|item| item.selected && item.dirty > 0)
-                    .count() as u32;
-                if dirty > 0 {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(trf!(
-                            "{} with changed files: these changes will be lost.",
-                            "{} avec des fichiers modifiés : ces modifications seront perdues.",
-                            labels::worktrees_label(dirty)
-                        ))
-                        .color(p.red),
-                    );
-                }
-                items().filter(|item| item.selected).count()
-            },
-        );
+            }
+            let dirty = items()
+                .filter(|item| item.selected && item.dirty > 0)
+                .count() as u32;
+            if dirty > 0 {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(trf!(
+                        "{} with changed files: these changes will be lost.",
+                        "{} avec des fichiers modifiés : ces modifications seront perdues.",
+                        labels::worktrees_label(dirty)
+                    ))
+                    .color(p.red),
+                );
+            }
+            items().filter(|item| item.selected).count()
+        });
         if let Some(remove) = decision {
             let confirm = self.confirm_clean.take().expect("checked above");
             if remove {
                 for group in &confirm.groups {
                     let removals = confirm.removals(group);
-                    if !removals.is_empty() {
-                        self.start(ctx, group.index, Request::RemoveWorktrees(removals));
+                    let branches = ConfirmClean::lone_branches(group);
+                    if !removals.is_empty() || !branches.is_empty() {
+                        self.start(ctx, group.index, Request::Clean { removals, branches });
                     }
                 }
             }
@@ -1559,6 +1724,7 @@ impl App {
                 "Their PR is merged, their work is in the main branch. The ticked branches will be deleted on this PC; those of the remote stay.",
                 "Leur PR est mergée, leur travail est dans la branche principale. Les branches cochées seront supprimées en local ; celles du dépôt distant ne bougent pas.",
             ),
+            delete_label,
             |ui| {
                 let p = theme::palette(ui.ctx());
                 toggle_all_link(
@@ -1623,6 +1789,7 @@ impl App {
                 "Changed files go back to the last commit, new files are deleted.",
                 "Les fichiers modifiés reviennent à leur version du dernier commit, les nouveaux fichiers sont supprimés.",
             ),
+            delete_label,
             |ui| {
                 let p = theme::palette(ui.ctx());
                 if confirm.group.items.len() > 1 {
@@ -1644,8 +1811,6 @@ impl App {
                     std::slice::from_mut(&mut confirm.group),
                     |ui, item| {
                         let (_, word) = labels::change_label(item.change.kind);
-                        let (added, removed) =
-                            counts.get(&item.change.path).copied().unwrap_or_default();
                         check_line(
                             ui,
                             p,
@@ -1653,19 +1818,7 @@ impl App {
                             RichText::new(&item.change.path),
                             None,
                             &format!("{}, {word}", item.change.path),
-                            |ui| {
-                                if removed > 0 {
-                                    ui.label(
-                                        RichText::new(format!("−{removed}")).small().color(p.red),
-                                    );
-                                }
-                                if added > 0 {
-                                    ui.label(
-                                        RichText::new(format!("+{added}")).small().color(p.sage),
-                                    );
-                                }
-                                ui.label(RichText::new(word).small().color(p.muted));
-                            },
+                            |ui| change_details(ui, p, counts, &item.change),
                         );
                     },
                 );
@@ -1695,6 +1848,108 @@ impl App {
         }
     }
 
+    /// Asks about every repo whose sync was blocked, once all the syncs under way are over:
+    /// a question that grows while it is read could be answered too fast.
+    fn ask_blocked(&mut self) {
+        if self.asking() || self.rows.iter().any(|row| row.syncing) {
+            return;
+        }
+        let groups: Vec<_> = self
+            .rows
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let changes = row.blocked.take()?;
+                Some(Group {
+                    index,
+                    repo: row.repo.name.clone(),
+                    items: vec![BlockedRepo {
+                        changes,
+                        counts: row.counts.clone(),
+                        selected: true,
+                    }],
+                })
+            })
+            .collect();
+        if !groups.is_empty() {
+            self.confirm_sync = Some(ConfirmSync { groups });
+        }
+    }
+
+    /// Whether a confirmation is open.
+    fn asking(&self) -> bool {
+        self.confirm.is_some()
+            || self.confirm_clean.is_some()
+            || self.confirm_branches.is_some()
+            || self.confirm_discard.is_some()
+            || self.confirm_sync.is_some()
+    }
+
+    fn confirm_sync(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &mut self.confirm_sync else {
+            return;
+        };
+        let title = scope_title(
+            tr("Overwrite changed files", "Écraser les fichiers modifiés"),
+            &confirm.groups,
+        );
+        let decision = confirm_modal(
+            ctx,
+            "sync-over",
+            &title,
+            tr(
+                "Git cannot pull over these files. Their changes will be deleted, then the sync goes on. Other changed files stay as they are.",
+                "Git ne peut pas récupérer les commits par-dessus ces fichiers. Leurs modifications seront supprimées, puis le sync reprendra. Les autres fichiers modifiés ne bougent pas.",
+            ),
+            |count| trf!("Delete and sync ({count})", "Supprimer et sync ({count})"),
+            |ui| {
+                let p = theme::palette(ui.ctx());
+                let several = confirm.groups.len() > 1;
+                egui::ScrollArea::vertical()
+                    .max_height(modal_list_height(ui.ctx()))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for group in &mut confirm.groups {
+                            for item in &mut group.items {
+                                if several {
+                                    ui.add_space(6.0);
+                                    tick_line(ui, p, &mut item.selected, &group.repo);
+                                }
+                                for change in &item.changes {
+                                    change_line(ui, p, several, &item.counts, change);
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(tr(
+                        "This cannot be undone: what is not committed will be lost.",
+                        "Irréversible : ce qui n'est pas commité sera perdu.",
+                    ))
+                    .color(p.red),
+                );
+                confirm
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.items)
+                    .filter(|item| item.selected)
+                    .map(|item| item.changes.len())
+                    .sum()
+            },
+        );
+        if let Some(overwrite) = decision {
+            let confirm = self.confirm_sync.take().expect("checked above");
+            if overwrite {
+                for group in confirm.groups {
+                    for item in group.items.into_iter().filter(|item| item.selected) {
+                        self.start(ctx, group.index, Request::SyncOver(item.changes));
+                    }
+                }
+            }
+        }
+    }
+
     /// None while some worktree statuses are still loading.
     fn clean_all(&self) -> Option<Option<ConfirmClean>> {
         let pending = self
@@ -1712,6 +1967,21 @@ impl App {
         })
     }
 
+    /// The merged worktrees and branches together, like [`Self::clean_all`].
+    fn everything(&self) -> Option<Option<ConfirmClean>> {
+        self.clean_all()?;
+        let groups: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| everything_group(i, r))
+            .collect();
+        Some(ConfirmClean::new(groups).map(|confirm| ConfirmClean {
+            everything: true,
+            ..confirm
+        }))
+    }
+
     fn prune_all(&self) -> Option<ConfirmBranches> {
         let groups: Vec<_> = self
             .rows
@@ -1722,31 +1992,47 @@ impl App {
         (!groups.is_empty()).then_some(ConfirmBranches { groups })
     }
 
-    fn fit_height(&mut self, ctx: &egui::Context, content: f32) {
-        if !self.auto_height {
+    /// Saves the size the user gives the window, once they are done resizing it.
+    fn remember_size(&mut self, ctx: &egui::Context) {
+        const SETTLED: Duration = Duration::from_millis(500);
+        if forced_height().is_some() {
             return;
         }
         if shell::is_filling(ctx) {
+            self.resized = None;
             return;
         }
-        let monitor = ctx.input(|i| i.viewport().monitor_size);
-        let need = content.max(ctx.data(|d| d.get_temp::<f32>(overlay_id()).unwrap_or(0.0)));
-        let max = monitor.map_or(f32::INFINITY, |m| m.y - SCREEN_RESERVE);
-        let height = need.min(max).max(MIN_HEIGHT).ceil();
-        // A request made before the window is on screen gets lost; one refused by the system
-        // must not be repeated for ever.
-        const TRIES: u8 = 10;
-        if self.fitted.0 != height {
-            self.fitted = (height, TRIES);
+        // The size asked for at start is in the system's points, whatever egui's zoom.
+        let size: [f32; 2] = (ctx.viewport_rect().size() * ctx.zoom_factor())
+            .round()
+            .into();
+        // Minimized, some systems say the window has no size.
+        if size[0] < MIN_SIZE[0] || size[1] < MIN_SIZE[1] {
+            return;
         }
-        let size = ctx.viewport_rect().size();
-        if (size.y - height).abs() <= 1.0 {
-            self.fitted.1 = 0;
+        if size != self.window_size {
+            self.window_size = size;
+            self.resized = Some(Instant::now());
+            ctx.request_repaint_after(SETTLED);
+        } else if self.resized.is_some_and(|t| t.elapsed() >= SETTLED) {
+            self.save_size();
         }
-        if self.fitted.1 > 0 {
-            self.fitted.1 -= 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(size.x, height)));
-            ctx.request_repaint_after(Duration::from_millis(30));
+    }
+
+    /// Just under the last card, as far as the screen allows.
+    fn fit_height(&self, ctx: &egui::Context, content: f32) {
+        let max = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map_or(f32::INFINITY, |m| m.y - SCREEN_RESERVE);
+        let height = content.min(max).max(MIN_SIZE[1]).ceil();
+        let width = ctx.viewport_rect().width();
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(width, height)));
+    }
+
+    fn save_size(&mut self) {
+        self.resized = None;
+        if let Err(e) = source::save_window_size(&source::config_file(), self.window_size) {
+            self.source_error = Some(e.to_string());
         }
     }
 
@@ -1754,11 +2040,12 @@ impl App {
     fn lanes(&mut self, ui: &mut Ui) -> f32 {
         let mut requests = Vec::new();
         let mut heading = 0;
+        // The bar goes in the margin, always there: no jump in width when it shows.
+        ui.spacing_mut().scroll.floating_allocated_width = 0.0;
         let shown = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // The scroll bar has the rest of the margin for itself.
                 ui.set_max_width(ui.available_width() - 11.0);
                 let top = ui.clip_rect().top();
                 let mut next = 0;
@@ -1842,7 +2129,10 @@ fn lane(ui: &mut Ui, index: usize, row: &mut Row, requests: &mut Vec<(usize, Req
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
                         let (at, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        let name = repo_name(ui, p, &row.repo.name, row.web.as_deref());
+                        let name = repo_name(ui, p, &row.repo);
+                        if let Some(url) = &row.web {
+                            github_link(ui, p, url, name.rect.height());
+                        }
                         let center = pos2(at.center().x, name.rect.center().y);
                         ui.painter().circle_filled(center, 4.0, dot);
                     });
@@ -2508,6 +2798,30 @@ fn section_head(ui: &mut Ui, source: &Source, titled: bool) -> f32 {
     top
 }
 
+/// A source in the menu, with a cross to remove it; true when that is clicked.
+fn source_line(ui: &mut Ui, p: &Palette, source: &Source) -> bool {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(4.0);
+            let cross = shell::bare_button(
+                ui,
+                p,
+                tr("Remove this source", "Retirer cette source"),
+                p.red,
+                shell::paint_cross,
+            );
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(source_label(&source.path)).truncate())
+                    .on_hover_text(source.path.display().to_string());
+            });
+            cross.clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
 fn source_title(ui: &mut Ui, p: &Palette, source: &Source) {
     let path = source.path.display().to_string();
     ui.add(
@@ -2526,15 +2840,12 @@ fn source_title(ui: &mut Ui, p: &Palette, source: &Source) {
     .on_hover_text(path);
 }
 
-fn repo_name(ui: &mut Ui, p: &Palette, name: &str, web: Option<&str>) -> egui::Response {
-    let font = FontId::new(12.0, theme::medium());
-    let Some(url) = web else {
-        return ui.add(egui::Label::new(RichText::new(name).font(font).color(p.muted)).truncate());
-    };
+/// The repo's name, which opens its folder.
+fn repo_name(ui: &mut Ui, p: &Palette, repo: &Repo) -> egui::Response {
     let id = ui.next_auto_id();
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-    let text = RichText::new(name)
-        .font(font)
+    let text = RichText::new(&repo.name)
+        .font(FontId::new(12.0, theme::medium()))
         .color(if hovered { p.link } else { p.muted });
     let response = ui
         .add(
@@ -2543,11 +2854,33 @@ fn repo_name(ui: &mut Ui, p: &Palette, name: &str, web: Option<&str>) -> egui::R
                 .sense(Sense::click()),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(trf!(
+            "Open the folder {}",
+            "Ouvrir le dossier {}",
+            source_label(&repo.path)
+        ));
+    if response.clicked() {
+        open_path(&repo.path);
+    }
+    response
+}
+
+fn github_link(ui: &mut Ui, p: &Palette, url: &str, height: f32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(14.0, height), Sense::click());
+    // The glyph sits low in its line.
+    ui.painter().text(
+        rect.center() - vec2(0.0, 1.0),
+        egui::Align2::CENTER_CENTER,
+        egui::special_emojis::GITHUB,
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        if response.hovered() { p.link } else { p.muted },
+    );
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(trf!("Open on GitHub: {url}", "Ouvrir sur GitHub : {url}"));
     if response.clicked() {
         open_path(Path::new(url));
     }
-    response
 }
 
 fn pr_badge(ui: &mut Ui, p: &Palette, pr: &Pr) {
@@ -2629,7 +2962,7 @@ fn branch_picker(
     if std::env::var("RAMO_BRANCHES").is_ok_and(|i| i.parse() == Ok(index)) {
         Popup::open_id(ui.ctx(), Popup::default_response_id(&trigger));
     }
-    // The popup opens on the side with more room and fits there: the window never grows for it.
+    // The popup opens on the side with more room and fits there.
     let window = ui.ctx().content_rect();
     let below = window.bottom() - trigger.rect.bottom();
     let above = trigger.rect.top() - window.top();
@@ -2640,15 +2973,7 @@ fn branch_picker(
     };
     // Filter row, gaps and frame.
     const CHROME: f32 = 76.0;
-    const MIN_LIST: f32 = 60.0;
-    let list_height = (room - CHROME).clamp(MIN_LIST, 340.0);
-    // Only a list that fits neither above nor below grows the window. Measured from the
-    // branch name, not the window, so the growth does not undo itself.
-    if above < CHROME + MIN_LIST
-        && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&trigger))
-    {
-        need_height(ui.ctx(), trigger.rect.bottom() + CHROME + MIN_LIST + 8.0);
-    }
+    let list_height = (room - CHROME).clamp(60.0, 340.0);
     Popup::menu(&trigger)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .width(380.0)
@@ -2820,7 +3145,8 @@ impl eframe::App for App {
             }
         }
         ctx.request_repaint_after(REFRESH_EVERY);
-        ctx.data_mut(|d| d.insert_temp(overlay_id(), 0.0_f32));
+        self.ask_blocked();
+        self.remember_size(&ctx);
         #[cfg(debug_assertions)]
         {
             if std::env::var_os("RAMO_PRUNE").is_some()
@@ -2879,35 +3205,40 @@ impl eframe::App for App {
             left: 14,
             right: 3,
             top: 0,
-            bottom: 4,
+            bottom: BOTTOM,
         });
-        let lanes = egui::CentralPanel::default_margins()
+        let cards = egui::CentralPanel::default_margins()
             .frame(body)
             .show(ui, |ui| match self.sources.is_empty() {
                 true => {
                     self.welcome(ui);
-                    0.0
+                    None
                 }
-                false => self.lanes(ui),
+                false => Some(self.lanes(ui)),
             });
-        shell::resize_edges(ui);
-        if self.confirm.is_some()
-            || self.confirm_clean.is_some()
-            || self.confirm_branches.is_some()
-            || self.confirm_discard.is_some()
+        if shell::resize_edges(ui)
+            && let Some(cards) = cards.inner
         {
+            let header = header.response.rect.height();
+            self.fit_height(&ctx, header + cards + f32::from(BOTTOM));
+        }
+        if self.asking() {
             shell::dim(ui);
         }
         self.confirm_remove(&ctx);
         self.confirm_clean(&ctx);
         self.confirm_branches(&ctx);
         self.confirm_discard(&ctx);
+        self.confirm_sync(&ctx);
         if self.confirm.is_none() && self.confirm_clean.is_none() {
             // Measured again next time: the folders change.
             self.sizes.clear();
         }
-        if !self.sources.is_empty() {
-            self.fit_height(&ctx, header.response.rect.height() + lanes.inner + 4.0);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.resized.is_some() {
+            self.save_size();
         }
     }
 

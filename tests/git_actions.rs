@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ramo::git;
+use ramo::git::{self, ChangeKind, Synced};
 
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -80,7 +80,7 @@ fn sync_pulls_and_pushes() {
     run(&f.b, &["push", "-q"]);
     git::fetch(&f.a).unwrap();
 
-    git::sync(&f.a).unwrap();
+    assert_eq!(git::sync(&f.a).unwrap(), Synced::Done);
 
     let status = git::status(&f.a).unwrap();
     assert_eq!((status.ahead, status.behind), (0, 0));
@@ -106,7 +106,7 @@ fn sync_publishes_branch_without_upstream() {
     let f = fixture();
     run(&f.a, &["switch", "-q", "-c", "new"]);
 
-    git::sync(&f.a).unwrap();
+    assert_eq!(git::sync(&f.a).unwrap(), Synced::Done);
 
     assert_eq!(
         git::status(&f.a).unwrap().upstream.as_deref(),
@@ -267,6 +267,164 @@ fn discard_leaves_the_other_files_alone() {
         std::fs::read_to_string(f.a.join("other.txt")).unwrap(),
         "mine"
     );
+}
+
+fn blocking(synced: Synced) -> Vec<(String, ChangeKind)> {
+    let Synced::Blocked(changes) = synced else {
+        panic!("synced");
+    };
+    changes.into_iter().map(|c| (c.path, c.kind)).collect()
+}
+
+/// `b` pushes a new README and a new `cache/b.txt`.
+fn push_from_b(f: &Fixture) {
+    std::fs::create_dir(f.b.join("cache")).unwrap();
+    commit(&f.b, "cache/b.txt", "from b");
+    commit(&f.b, "README", "from b");
+    run(&f.b, &["push", "-q"]);
+}
+
+#[test]
+fn sync_goes_on_with_changes_that_are_not_in_the_way() {
+    let f = fixture();
+    push_from_b(&f);
+    std::fs::write(f.a.join("draft.txt"), "draft").unwrap();
+
+    assert_eq!(git::sync(&f.a).unwrap(), Synced::Done);
+
+    assert!(f.a.join("cache/b.txt").exists());
+    assert!(f.a.join("draft.txt").exists());
+}
+
+#[test]
+fn sync_names_only_the_changes_in_the_way_and_touches_nothing() {
+    let f = fixture();
+    push_from_b(&f);
+    std::fs::write(f.a.join("README"), "mine").unwrap();
+    std::fs::write(f.a.join("draft.txt"), "draft").unwrap();
+    std::fs::create_dir(f.a.join("cache")).unwrap();
+    std::fs::write(f.a.join("cache/b.txt"), "mine").unwrap();
+    std::fs::write(f.a.join("cache/other.txt"), "mine").unwrap();
+
+    let blocked = blocking(git::sync(&f.a).unwrap());
+
+    assert_eq!(
+        blocked,
+        [
+            ("README".to_owned(), ChangeKind::Modified),
+            ("cache/b.txt".to_owned(), ChangeKind::Untracked),
+        ]
+    );
+    let read = |file: &str| std::fs::read_to_string(f.a.join(file)).unwrap();
+    assert_eq!(
+        (read("README"), read("cache/b.txt")),
+        ("mine".into(), "mine".into())
+    );
+}
+
+#[test]
+fn sync_over_replaces_the_changes_in_the_way_and_keeps_the_others() {
+    let f = fixture();
+    push_from_b(&f);
+    std::fs::write(f.a.join("README"), "mine").unwrap();
+    std::fs::create_dir(f.a.join("cache")).unwrap();
+    std::fs::write(f.a.join("cache/b.txt"), "mine").unwrap();
+    std::fs::write(f.a.join("cache/other.txt"), "mine").unwrap();
+    let Synced::Blocked(changes) = git::sync(&f.a).unwrap() else {
+        panic!("synced");
+    };
+
+    assert_eq!(git::sync_over(&f.a, &changes).unwrap(), Synced::Done);
+
+    let read = |file: &str| std::fs::read_to_string(f.a.join(file)).unwrap();
+    assert_eq!(read("README"), "from b");
+    assert_eq!(read("cache/b.txt"), "from b");
+    assert_eq!(read("cache/other.txt"), "mine");
+}
+
+#[test]
+fn sync_over_deletes_nothing_when_the_remote_is_unreachable() {
+    let f = fixture();
+    push_from_b(&f);
+    std::fs::write(f.a.join("README"), "mine").unwrap();
+    let Synced::Blocked(changes) = git::sync(&f.a).unwrap() else {
+        panic!("synced");
+    };
+    run(
+        &f.a,
+        &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+    );
+
+    assert!(git::sync_over(&f.a, &changes).is_err());
+
+    assert_eq!(std::fs::read_to_string(f.a.join("README")).unwrap(), "mine");
+}
+
+#[test]
+fn sync_names_staged_changes_that_stop_a_merge() {
+    let f = fixture();
+    push_from_b(&f);
+    commit(&f.a, "a.txt", "a");
+    std::fs::write(f.a.join("my notes.txt"), "notes").unwrap();
+    run(&f.a, &["add", "my notes.txt"]);
+
+    assert_eq!(
+        blocking(git::sync(&f.a).unwrap()),
+        [("my notes.txt".to_owned(), ChangeKind::Added)]
+    );
+}
+
+#[test]
+fn sync_with_rebase_names_every_tracked_change() {
+    let f = fixture();
+    commit(&f.a, "other.txt", "other");
+    run(&f.a, &["config", "pull.rebase", "true"]);
+    push_from_b(&f);
+    std::fs::write(f.a.join("other.txt"), "mine").unwrap();
+    std::fs::write(f.a.join("draft.txt"), "draft").unwrap();
+
+    assert_eq!(
+        blocking(git::sync(&f.a).unwrap()),
+        [("other.txt".to_owned(), ChangeKind::Modified)]
+    );
+}
+
+#[test]
+fn sync_with_rebase_and_nothing_to_pull_pushes_and_keeps_the_changes() {
+    let f = fixture();
+    run(&f.a, &["config", "pull.rebase", "true"]);
+    commit(&f.a, "a.txt", "a");
+    std::fs::write(f.a.join("README"), "mine").unwrap();
+
+    assert_eq!(git::sync(&f.a).unwrap(), Synced::Done);
+
+    let log = run(&f.origin, &["log", "--format=%s", "main"]);
+    assert!(log.lines().any(|l| l == "a.txt"), "origin log: {log}");
+    assert_eq!(changes(&f.a).len(), 1);
+}
+
+#[test]
+fn sync_that_fails_for_another_reason_blames_no_file() {
+    let f = fixture();
+    std::fs::write(f.a.join("README"), "mine").unwrap();
+    run(
+        &f.a,
+        &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+    );
+
+    assert!(git::sync(&f.a).is_err());
+}
+
+#[test]
+fn sync_conflict_with_other_changes_blames_no_file() {
+    let f = fixture();
+    push_from_b(&f);
+    commit(&f.a, "README", "from a");
+    std::fs::write(f.a.join("draft.txt"), "draft").unwrap();
+
+    let err = git::sync(&f.a).unwrap_err().to_string();
+
+    assert!(err.contains("README"), "error: {err}");
 }
 
 #[test]

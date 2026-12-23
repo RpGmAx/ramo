@@ -13,6 +13,9 @@ struct Config {
     /// None follows the PC.
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<Language>,
+    /// Width and height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<[f32; 2]>,
 }
 
 impl Config {
@@ -61,6 +64,18 @@ pub fn saved_language(config: &Path) -> Option<Language> {
 pub fn save_language(config: &Path, language: Language) -> anyhow::Result<()> {
     let saved = Config {
         language: Some(language),
+        ..Config::load(config)
+    };
+    saved.save(config)
+}
+
+pub fn saved_window_size(config: &Path) -> Option<[f32; 2]> {
+    Config::load(config).window
+}
+
+pub fn save_window_size(config: &Path, size: [f32; 2]) -> anyhow::Result<()> {
+    let saved = Config {
+        window: Some(size),
         ..Config::load(config)
     };
     saved.save(config)
@@ -198,6 +213,20 @@ mod tests {
 
         save(&config, &["/b".into()]).unwrap();
         assert_eq!(saved_language(&config), Some(Language::French));
+        assert_eq!(load_saved(&config), [PathBuf::from("/b")]);
+    }
+
+    #[test]
+    fn window_size_is_saved_apart_from_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        save(&config, &["/a".into()]).unwrap();
+        assert_eq!(saved_window_size(&config), None);
+
+        save_window_size(&config, [900.0, 640.0]).unwrap();
+        save(&config, &["/b".into()]).unwrap();
+
+        assert_eq!(saved_window_size(&config), Some([900.0, 640.0]));
         assert_eq!(load_saved(&config), [PathBuf::from("/b")]);
     }
 

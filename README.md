@@ -36,12 +36,17 @@ No commit, staging or diff: that is the agent's job (or yours, in the terminal).
 
 - **Several sources** in one window, each a git folder or a VS Code workspace.
 - **One card per repo**, with a coloured dot for its state: green up to date, amber behind,
-  cyan ahead, purple unpublished branch, red error. The repo's name opens its GitHub page.
+  cyan ahead, purple unpublished branch, red error. The repo's name opens its folder, and
+  the icon next to it its GitHub page.
 - **The branch**, in large type, opens the list of local then remote branches, with a
   filter. Choosing a remote one creates the local branch that follows it.
 - **Sync** shows the counts ("Sync ↓2", "Sync ↑1", "Publish") and does what VS Code does:
   `git pull` then `git push`, or `git push -u origin <branch>` to publish. **Fetch** runs
   `git fetch --prune`.
+- **Changed files in the way of a Sync** are listed, and overwritten only if you say so; the
+  other changed files stay as they are.
+- **Fetch all** and **Sync all** do it for every repo at once. Sync all leaves the unpublished
+  branches alone.
 - **Changed files** unfold under the repo, with their status and the lines added or removed;
   a click opens the file. **Discard changes** puts the repo back to its last commit, and the
   cross on a line does so for that file only, after asking.
@@ -52,8 +57,8 @@ No commit, staging or diff: that is the agent's job (or yours, in the terminal).
   - The bin deletes the worktree after asking, and its branch if you want (ticked from the
     start when the PR is merged).
 - **GitHub PRs** of your branches are shown, through `gh`; a click opens them.
-- **Clean up** deletes at once, in every repo, the worktrees or the branches whose PR is
-  merged. Each has its box, ticked unless it has uncommitted changes, and the question says
+- **Clean up** deletes at once, in every repo, the worktrees, the branches, or both, whose PR
+  is merged. Each has its box, ticked unless it has uncommitted changes, and the question says
   how much disk space it frees.
 - It fetches when it opens, then every 5 minutes; the state is refreshed every 5 seconds.
 - In French on a PC in French, in English elsewhere (**Sources** to change), and light or
@@ -74,8 +79,8 @@ It needs `git`, and [`gh`](https://cli.github.com/), signed in, to show the PRs.
 ## How to use it
 
 The first time, choose a git folder, or a `.code-workspace` file to follow all its folders.
-**Sources**, at the bottom of the strip, adds or removes some. The list and the language are
-kept in `ramo/config.json`, in the user's configuration folder.
+**Sources**, at the bottom of the strip, adds or removes some. The list, the language and the
+size of the window are kept in `ramo/config.json`, in the user's configuration folder.
 
 ```bash
 ramo-x86_64.AppImage --source ~/projects/team.code-workspace --source ~/projects/toolbox
@@ -84,8 +89,8 @@ ramo-x86_64.AppImage --source ~/projects/team.code-workspace --source ~/projects
 `--source`, as many times as needed, opens these folders or workspaces instead of the saved
 ones.
 
-The window moves by the strip or the title line, resizes by its edges, and a double click
-maximizes it.
+The window moves by the strip or the title line, and a double click there maximizes it. It
+resizes by its edges; a double click on the top or bottom one fits its height to the repos.
 
 ## Build
 

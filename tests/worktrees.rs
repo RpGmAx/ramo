@@ -403,3 +403,43 @@ fn delete_branches_goes_on_past_a_failure() {
     let local = git::branches(&f.main).unwrap().local;
     assert_eq!(local, ["feat", "main"]);
 }
+
+#[test]
+fn clean_removes_worktrees_and_branches_past_a_failure() {
+    let f = fixture();
+    run(&f.main, &["branch", "done"]);
+    // Refused: its changes are not to be dropped.
+    std::fs::write(f.wt.join("feat.txt"), "edited").unwrap();
+    let wt2 = f.main.parent().unwrap().join("wt2");
+    run(
+        &f.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat2",
+            wt2.to_str().unwrap(),
+        ],
+    );
+    let removal = |path: &Path, branch: &str| git::Removal {
+        path: path.to_owned(),
+        force: false,
+        branch: Some(branch.to_owned()),
+    };
+    let mut progress = Vec::new();
+
+    let err = git::clean(
+        &f.main,
+        &[removal(&f.wt, "feat"), removal(&wt2, "feat2")],
+        &["done".to_owned()],
+        |done| progress.push(done),
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.starts_with("wt: "), "error: {err}");
+    assert_eq!(progress, [1, 2, 3]);
+    assert!(f.wt.exists() && !wt2.exists());
+    assert_eq!(git::branches(&f.main).unwrap().local, ["feat", "main"]);
+}

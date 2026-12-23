@@ -77,11 +77,13 @@ pub fn grip(ui: &Ui, rect: Rect, name: &str) {
     }
 }
 
-/// To be laid last, over everything that touches the edges.
-pub fn resize_edges(ui: &Ui) {
+/// To be laid last, over everything that touches the edges. True on a double click on the top
+/// or bottom one, which asks for the height of the content.
+pub fn resize_edges(ui: &Ui) -> bool {
     if is_filling(ui.ctx()) {
-        return;
+        return false;
     }
+    let mut fit = false;
     let w = ui.ctx().viewport_rect();
     let (inner, reach) = (w.shrink(EDGE), w.shrink(CORNER_REACH));
     let zone = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
@@ -127,7 +129,9 @@ pub fn resize_edges(ui: &Ui) {
         if edge.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(to));
         }
+        fit |= edge.double_clicked() && matches!(to, To::North | To::South);
     }
+    fit
 }
 
 fn cursor(to: ResizeDirection) -> CursorIcon {
@@ -256,6 +260,22 @@ pub fn paint_fetch(ui: &Ui, rect: Rect, color: Color32) {
     );
 }
 
+/// An arrow down, for what comes in, and one up, for what goes out.
+pub fn paint_sync(ui: &Ui, rect: Rect, color: Color32) {
+    paint_lines(
+        ui,
+        rect,
+        color,
+        1.5,
+        &[
+            &[(7.5, 4.0), (7.5, 20.0)],
+            &[(3.0, 15.5), (7.5, 20.0), (12.0, 15.5)],
+            &[(16.5, 20.0), (16.5, 4.0)],
+            &[(12.0, 8.5), (16.5, 4.0), (21.0, 8.5)],
+        ],
+    );
+}
+
 pub fn paint_trash(ui: &Ui, rect: Rect, color: Color32) {
     paint_lines(
         ui,
@@ -345,12 +365,13 @@ mod tests {
 
     const SIZE: egui::Vec2 = vec2(760.0, 400.0);
 
-    /// One frame per event, the way a slow hand sends them; returns what the window is told.
-    fn play(events: Vec<Event>) -> (Vec<ViewportCommand>, u32) {
+    /// One frame per event, the way a slow hand sends them; returns what the window is told,
+    /// the clicks on the button, and how many times the content's height is asked for.
+    fn play(events: Vec<Event>) -> (Vec<ViewportCommand>, u32, u32) {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut told = Vec::new();
-        let mut clicks = 0;
+        let (mut clicks, mut fits) = (0, 0);
         let frames = std::iter::once(None).chain(events.into_iter().map(Some));
         for (n, event) in frames.enumerate() {
             let input = RawInput {
@@ -368,7 +389,7 @@ mod tests {
                         clicks += 1;
                     }
                 });
-                resize_edges(ui);
+                fits += u32::from(resize_edges(ui));
             });
             output.textures_delta.clear();
             if let Some(root) = output.viewport_output.get(&ViewportId::ROOT) {
@@ -377,7 +398,7 @@ mod tests {
                 told.extend(root.commands.iter().filter(about_the_window).cloned());
             }
         }
-        (told, clicks)
+        (told, clicks, fits)
     }
 
     fn press(at: Pos2, pressed: bool) -> Event {
@@ -428,14 +449,29 @@ mod tests {
     fn a_double_click_fills_the_screen() {
         let at = pos2(300.0, 20.0);
         let events = [true, false, true, false].map(|pressed| press(at, pressed));
-        let (told, _) = play(events.to_vec());
-        assert_eq!(told, vec![ViewportCommand::Maximized(true)]);
+        let (told, _, fits) = play(events.to_vec());
+        assert_eq!((told, fits), (vec![ViewportCommand::Maximized(true)], 0));
+    }
+
+    #[test]
+    fn a_double_click_on_the_top_or_bottom_edge_fits_the_height() {
+        let (w, h) = (SIZE.x, SIZE.y);
+        for (at, expected) in [
+            (pos2(w / 2.0, 2.0), 1),
+            (pos2(w / 2.0, h - 2.0), 1),
+            (pos2(2.0, h / 2.0), 0),
+            (pos2(w - 2.0, h - 2.0), 0),
+        ] {
+            let events = [true, false, true, false].map(|pressed| press(at, pressed));
+            let (told, _, fits) = play(events.to_vec());
+            assert_eq!((told, fits), (vec![], expected), "{at:?}");
+        }
     }
 
     #[test]
     fn a_click_on_a_button_does_not_move_the_window() {
         let at = pos2(30.0, 80.0);
-        let (told, clicks) = play(vec![
+        let (told, clicks, _) = play(vec![
             Event::PointerMoved(at),
             press(at, true),
             press(at, false),

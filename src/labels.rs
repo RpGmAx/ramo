@@ -50,6 +50,12 @@ pub fn sync_label(status: &RepoStatus) -> String {
     }
 }
 
+/// Whether syncing every repo at once includes this one. An unpublished branch is left out:
+/// it may not be meant for the remote yet.
+pub fn to_sync(status: &RepoStatus) -> bool {
+    status.branch.is_some() && status.upstream.is_some() && (status.behind > 0 || status.ahead > 0)
+}
+
 fn count(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -212,6 +218,18 @@ mod tests {
             ..tracked(0, 0)
         };
         assert_eq!(sync_label(&unpublished), "Publish");
+    }
+
+    #[test]
+    fn only_published_branches_with_commits_to_move_are_to_sync() {
+        assert!(to_sync(&tracked(1, 0)));
+        assert!(to_sync(&tracked(0, 1)));
+        assert!(!to_sync(&tracked(0, 0)));
+        let unpublished = RepoStatus {
+            upstream: None,
+            ..tracked(0, 0)
+        };
+        assert!(!to_sync(&unpublished));
     }
 
     #[test]
