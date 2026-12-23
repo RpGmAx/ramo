@@ -90,7 +90,8 @@ ramo-x86_64.AppImage --source ~/projects/team.code-workspace --source ~/projects
 ones.
 
 The window moves by the strip or the title line, and a double click there maximizes it. It
-resizes by its edges; a double click on the top or bottom one fits its height to the repos.
+resizes by its edges, and opens next time at the size you gave it; a double click on the top
+or bottom edge fits its height to the repos.
 
 ## Build
 
