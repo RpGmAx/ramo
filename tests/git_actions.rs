@@ -268,3 +268,20 @@ fn discard_leaves_the_other_files_alone() {
         "mine"
     );
 }
+
+#[test]
+fn discard_takes_brackets_in_a_name_literally() {
+    let f = fixture();
+    for name in ["[id].txt", "i.txt"] {
+        std::fs::write(f.a.join(name), "new").unwrap();
+    }
+    let target: Vec<_> = changes(&f.a)
+        .into_iter()
+        .filter(|c| c.path == "[id].txt")
+        .collect();
+
+    git::discard(&f.a, &target).unwrap();
+
+    let left: Vec<_> = changes(&f.a).into_iter().map(|c| c.path).collect();
+    assert_eq!(left, ["i.txt"]);
+}

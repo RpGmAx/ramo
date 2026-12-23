@@ -317,12 +317,19 @@ pub fn discard(repo: &Path, changes: &[Change]) -> anyhow::Result<()> {
         .flat_map(|c| std::iter::once(c.path.as_str()).chain(c.from.as_deref()))
         .collect();
     if !tracked.is_empty() {
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+        let mut args = vec![
+            "--literal-pathspecs",
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+        ];
         args.extend(tracked);
         git(repo, &args)?;
     }
     if !untracked.is_empty() {
-        let mut args = vec!["clean", "-f", "-d", "--"];
+        let mut args = vec!["--literal-pathspecs", "clean", "-f", "-d", "--"];
         args.extend(untracked.iter().map(|c| c.path.as_str()));
         git(repo, &args)?;
     }
